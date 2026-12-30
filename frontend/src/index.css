@@ -1,0 +1,142 @@
+@import "tailwindcss";
+
+:root {
+  /* Cool-tinted neutral 2-surface palette (constant hue 250) */
+  --surface-0: oklch(0.974 0.006 250);
+  --surface-1: oklch(1 0 0);
+  --surface-subtle: oklch(0.946 0.009 250);
+
+  /* Ink hierarchy (constant hue 250) */
+  --ink-primary: oklch(0.185 0.018 250);
+  --ink-secondary: oklch(0.415 0.018 250);
+  --ink-muted: oklch(0.495 0.014 250);
+
+  /* Borders: >= 3:1 contrast against white for form controls */
+  --border-control: oklch(0.58 0.015 250);
+  --border-subtle: oklch(0.875 0.009 250);
+  --border-row: oklch(0.185 0.018 250 / 0.07);
+
+  /* Semantic status inks/surfaces (plain-word urgency, WCAG AA) */
+  --status-ok-bg: oklch(0.955 0.032 155);
+  --status-ok-ink: oklch(0.305 0.095 155);
+  --status-warn-bg: oklch(0.958 0.042 80);
+  --status-warn-ink: oklch(0.365 0.105 68);
+  --status-risk-bg: oklch(0.955 0.035 28);
+  --status-risk-ink: oklch(0.395 0.145 25);
+
+  /* Flat brand accent ramp (constant hue 235; step L -0.103, bump C +0.02) */
+  --color-accent-50: oklch(0.960 0.020 235);
+  --color-accent-100: oklch(0.857 0.040 235);
+  --color-accent-200: oklch(0.754 0.060 235);
+  --color-accent-300: oklch(0.651 0.080 235);
+  --color-accent-400: oklch(0.548 0.100 235);
+  --color-accent-500: oklch(0.445 0.120 235);
+  --color-accent-600: oklch(0.342 0.140 235);
+  --color-accent-700: oklch(0.239 0.160 235);
+
+  /* Typography scale — max 3 text sizes per screen */
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+
+  --text-hero: clamp(2.5rem, 4.8vw, 3.75rem);
+  --text-heading: clamp(1.375rem, 2.3vw, 1.875rem);
+  --text-body: 1rem;
+}
+
+@theme inline {
+  --font-display: var(--font-display);
+  --font-sans: var(--font-body);
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-border-control: var(--border-control);
+  --color-border-subtle: var(--border-subtle);
+  --color-accent-50: var(--color-accent-50);
+  --color-accent-100: var(--color-accent-100);
+  --color-accent-200: var(--color-accent-200);
+  --color-accent-300: var(--color-accent-300);
+  --color-accent-400: var(--color-accent-400);
+  --color-accent-500: var(--color-accent-500);
+  --color-accent-600: var(--color-accent-600);
+  --color-accent-700: var(--color-accent-700);
+}
+
+@layer base {
+  html {
+    background-color: var(--surface-0);
+    color: var(--ink-primary);
+    font-family: var(--font-body);
+    font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100svh;
+    background-color: var(--surface-0);
+    color: var(--ink-primary);
+    font-size: var(--text-body);
+    line-height: 1.5;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    color: var(--ink-primary);
+    margin: 0;
+  }
+
+  p {
+    text-wrap: pretty;
+    margin: 0;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent-500);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-hero {
+  font-family: var(--font-display);
+  font-size: var(--text-hero);
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+
+.text-heading {
+  font-family: var(--font-display);
+  font-size: var(--text-heading);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.text-body {
+  font-family: var(--font-body);
+  font-size: var(--text-body);
+  line-height: 1.5;
+}
+
+@keyframes copy-confirm-pulse {
+  0% {
+    box-shadow: 0 0 0 0 oklch(0.445 0.12 235 / 0.38);
+  }
+  100% {
+    box-shadow: 0 0 0 10px oklch(0.445 0.12 235 / 0);
+  }
+}
+
+.animate-copy-pulse {
+  animation: copy-confirm-pulse 420ms ease-out;
+}
