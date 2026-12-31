@@ -217,24 +217,33 @@ export function DashboardPage() {
   ) => {
     event.stopPropagation()
     const shareUrl = `${window.location.origin}/p/${proposal.slug}`
+    let copied = false
     try {
       await navigator.clipboard.writeText(shareUrl)
+      copied = true
     } catch {
       const textarea = document.createElement('textarea')
       textarea.value = shareUrl
       textarea.style.position = 'fixed'
       textarea.style.opacity = '0'
       document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
+      try {
+        textarea.select()
+        copied = document.execCommand('copy')
+      } finally {
+        textarea.remove()
+      }
     }
-    setCopiedId(proposal.id)
-    setToastMessage('Proposal link copied.')
-    window.setTimeout(
-      () => setCopiedId((prev) => (prev === proposal.id ? null : prev)),
-      2000,
-    )
+    if (copied) {
+      setCopiedId(proposal.id)
+      setToastMessage('Proposal link copied.')
+      window.setTimeout(
+        () => setCopiedId((prev) => (prev === proposal.id ? null : prev)),
+        2000,
+      )
+    } else {
+      setToastMessage('Could not copy link automatically. Please copy it manually.')
+    }
   }
 
   const handleDuplicate = async (

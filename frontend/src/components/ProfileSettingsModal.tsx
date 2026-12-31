@@ -37,6 +37,7 @@ export function ProfileSettingsModal({
 
   useEffect(() => {
     currentUserIdRef.current = userId
+    setSaving(false)
   }, [userId])
 
   useEffect(() => {
@@ -271,7 +272,7 @@ export function ProfileSettingsModal({
                 id="settings-hourly-rate"
                 label="Default hourly rate"
                 prefix={getCurrencySymbol(defaultCurrency)}
-                step="5"
+                step="any"
                 value={defaultHourlyRate}
                 onValueChange={setDefaultHourlyRate}
               />

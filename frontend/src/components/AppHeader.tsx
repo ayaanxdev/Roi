@@ -99,6 +99,7 @@ export function AppHeader({ showDashboardLink = true }: AppHeaderProps) {
 
       {user ? (
         <ProfileSettingsModal
+          key={user.id}
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
         />

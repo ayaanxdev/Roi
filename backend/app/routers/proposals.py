@@ -608,11 +608,13 @@ async def send_proposal(
             .eq("status", "draft")
             .execute()
         )
-        updated_proposal = (
-            updated_res.data[0]
-            if updated_res.data
-            else {**proposal_row, "status": "sent"}
-        )
+        if updated_res.data:
+            updated_proposal = updated_res.data[0]
+        else:
+            refreshed = await asyncio.to_thread(
+                _get_owned_proposal, supabase, proposal_id, owner_id
+            )
+            updated_proposal = refreshed if refreshed is not None else proposal_row
 
     await asyncio.to_thread(
         track_proposal_sent,

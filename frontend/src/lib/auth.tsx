@@ -38,17 +38,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [modalOpen, setModalOpen] = useState(false)
   const [modalMode, setModalMode] = useState<AuthModalMode>('signin')
   const [modalReason, setModalReason] = useState<string | null>(null)
-  const previousUserIdRef = useRef<string | null>(null)
+  const lastSignedInUserIdRef = useRef<string | null>(null)
 
   const syncUserChange = useCallback((nextUserId: string | null) => {
+    if (nextUserId === null) {
+      // Transient expiry/sign-out event: drop bootstrap cache, preserve user-scoped autosaves
+      clearBootstrapCache()
+      return
+    }
     if (
-      previousUserIdRef.current !== null &&
-      previousUserIdRef.current !== nextUserId
+      lastSignedInUserIdRef.current !== null &&
+      lastSignedInUserIdRef.current !== nextUserId
     ) {
       clearBootstrapCache()
       clearAllBuilderAutosaves()
     }
-    previousUserIdRef.current = nextUserId
+    lastSignedInUserIdRef.current = nextUserId
   }, [])
 
   const openAuthModal = useCallback(
@@ -68,7 +73,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = useCallback(async () => {
     clearBootstrapCache()
     clearAllBuilderAutosaves()
-    previousUserIdRef.current = null
+    lastSignedInUserIdRef.current = null
     resetAnalytics()
     if (supabase) {
       await supabase.auth.signOut().catch(() => {
@@ -117,9 +122,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Only clear session & prompt sign-in when API explicitly returns 401
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      // Preserve user-scoped autosaves across transient 401 expiry
       clearBootstrapCache()
-      clearAllBuilderAutosaves()
-      previousUserIdRef.current = null
       setSession(null)
       resetAnalytics()
       openAuthModal('signin', 'Your session expired. Sign in to continue.')

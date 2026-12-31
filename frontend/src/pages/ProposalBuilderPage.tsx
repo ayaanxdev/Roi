@@ -178,6 +178,10 @@ export function ProposalBuilderPage() {
   const [restoredFromAutosave, setRestoredFromAutosave] = useState(false)
   const baseDraftRef = useRef<ProposalDraft | null>(null)
   const latestDraftRef = useRef<ProposalDraft>(draft)
+  const latestIsDirtyRef = useRef(false)
+  const restoredFromAutosaveRef = useRef(false)
+  const hadRoiDraftOnMountRef = useRef(Boolean(readRoiDraft()))
+  const [initializedKey, setInitializedKey] = useState<string | null>(null)
 
   useEffect(() => {
     currentUserIdRef.current = userId
@@ -187,11 +191,19 @@ export function ProposalBuilderPage() {
     latestDraftRef.current = draft
   }, [draft])
 
+  useEffect(() => {
+    restoredFromAutosaveRef.current = restoredFromAutosave
+  }, [restoredFromAutosave])
+
   const isLocked = savedProposal?.status === 'accepted'
   const isDirty = useMemo(
     () => !loading && !isLocked && JSON.stringify(draft) !== savedSnapshot,
     [draft, savedSnapshot, loading, isLocked],
   )
+
+  useEffect(() => {
+    latestIsDirtyRef.current = isDirty
+  }, [isDirty])
 
   // Skip redundant getBootstrap() if cache for this exact user already exists
   useEffect(() => {
@@ -222,6 +234,19 @@ export function ProposalBuilderPage() {
         }
         setProfile(data.profile)
         writeBootstrapCache(data)
+
+        // Apply profile defaults on /builder/new when draft is still untouched
+        if (
+          isNew &&
+          !latestIsDirtyRef.current &&
+          !restoredFromAutosaveRef.current &&
+          !hadRoiDraftOnMountRef.current
+        ) {
+          const nextBase = createInitialDraft(null, data.profile)
+          baseDraftRef.current = nextBase
+          setDraft(nextBase)
+          setSavedSnapshot(JSON.stringify(nextBase))
+        }
       })
       .catch(() => {
         // Keep defaults
@@ -229,7 +254,7 @@ export function ProposalBuilderPage() {
     return () => {
       active = false
     }
-  }, [authReady, userId])
+  }, [authReady, userId, isNew])
 
   // Load existing proposal or hydrate new draft (user-scoped autosave restore)
   useEffect(() => {
@@ -237,8 +262,10 @@ export function ProposalBuilderPage() {
     const requestUserId = userId
 
     if (isNew) {
+      const roiDraft = readRoiDraft()
+      hadRoiDraftOnMountRef.current = Boolean(roiDraft)
       const base = createInitialDraft(
-        readRoiDraft(),
+        roiDraft,
         readBootstrapCache(requestUserId)?.profile ?? null,
       )
       baseDraftRef.current = base
@@ -257,11 +284,13 @@ export function ProposalBuilderPage() {
       setLoading(false)
       setErrorMessage(null)
       setIsNetworkError(false)
+      setInitializedKey(`${requestUserId}:new`)
       return
     }
 
     if (skipLoadForIdRef.current === id) {
       skipLoadForIdRef.current = null
+      setInitializedKey(`${requestUserId}:${id}`)
       return
     }
 
@@ -269,6 +298,7 @@ export function ProposalBuilderPage() {
     setLoading(true)
     setErrorMessage(null)
     setIsNetworkError(false)
+    setInitializedKey(null)
 
     getProposal(id)
       .then((record) => {
@@ -292,11 +322,13 @@ export function ProposalBuilderPage() {
             setDraft(autosaved.draft)
             setRestoredFromAutosave(true)
             setToastMessage('Restored unsaved local edits.')
+            setInitializedKey(`${requestUserId}:${id}`)
             return
           }
         }
         setDraft(base)
         setRestoredFromAutosave(false)
+        setInitializedKey(`${requestUserId}:${id}`)
       })
       .catch((error: unknown) => {
         if (!active || currentUserIdRef.current !== requestUserId) return
@@ -318,9 +350,20 @@ export function ProposalBuilderPage() {
     }
   }, [authReady, userId, id, isNew, loadRetryToken])
 
-  // Debounced user-scoped localStorage autosave when dirty
+  // Debounced user-scoped localStorage autosave when dirty; clear when reverted to clean state
   useEffect(() => {
-    if (!isDirty || !userId) return
+    if (!userId || loading || isLocked) return
+    const expectedKey = `${userId}:${autosaveKey}`
+    if (initializedKey !== expectedKey) return
+
+    if (!isDirty) {
+      clearBuilderAutosave(userId, autosaveKey)
+      if (restoredFromAutosave) {
+        setRestoredFromAutosave(false)
+      }
+      return
+    }
+
     const saveUserId = userId
     const timer = window.setTimeout(() => {
       if (currentUserIdRef.current === saveUserId) {
@@ -328,7 +371,7 @@ export function ProposalBuilderPage() {
       }
     }, 600)
     return () => window.clearTimeout(timer)
-  }, [draft, isDirty, userId, autosaveKey])
+  }, [draft, isDirty, userId, autosaveKey, loading, isLocked, initializedKey, restoredFromAutosave])
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
@@ -403,16 +446,33 @@ export function ProposalBuilderPage() {
       draft.currency,
       draft.verticalPreset,
     )
+    const nextTiers = draft.tiers.map((tier) => {
+      const match = fitted.tiers.find((item) => item.tierKey === tier.tierKey)
+      return match ? { ...tier, buildFee: match.buildFee } : tier
+    })
+    const check = calculateProposalMath(
+      draft.roiInputs,
+      nextTiers,
+      fitted.discoveryFee,
+      fitted.monthlyRetainer,
+      draft.scenarioMode,
+    )
+    const allFit = check.tiers.every(
+      (tier) => !tier.belowFloor && !tier.aboveCeiling,
+    )
     setDraft((prev) => ({
       ...prev,
       discoveryFee: fitted.discoveryFee,
       monthlyRetainer: fitted.monthlyRetainer,
-      tiers: prev.tiers.map((tier) => {
-        const match = fitted.tiers.find((item) => item.tierKey === tier.tierKey)
-        return match ? { ...tier, buildFee: match.buildFee } : tier
-      }),
+      tiers: nextTiers,
     }))
-    setToastMessage('Fees auto-fitted inside Floor and 5× Ceiling.')
+    if (allFit) {
+      setToastMessage('Fees auto-fitted inside Floor and 5× Ceiling.')
+    } else {
+      setToastMessage(
+        'Fees adjusted, but the problem cost is too small to fit all 3 tiers within your Floor and 5× Ceiling.',
+      )
+    }
   }
 
   const handleApplyVerticalDeliverables = () => {

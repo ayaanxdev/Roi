@@ -40,7 +40,8 @@ BEGIN
     SELECT p.status
       INTO v_parent_status
       FROM public.proposals p
-     WHERE p.id = OLD.proposal_id;
+     WHERE p.id = OLD.proposal_id
+       FOR SHARE;
 
     IF v_parent_status = 'accepted' THEN
         RAISE EXCEPTION 'PROPOSAL_LOCKED_ACCEPTED'
@@ -51,7 +52,8 @@ BEGIN
         SELECT p.status
           INTO v_parent_status
           FROM public.proposals p
-         WHERE p.id = NEW.proposal_id;
+         WHERE p.id = NEW.proposal_id
+           FOR SHARE;
 
         IF v_parent_status = 'accepted' THEN
             RAISE EXCEPTION 'PROPOSAL_LOCKED_ACCEPTED'
