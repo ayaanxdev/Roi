@@ -36,6 +36,26 @@ function nonNegative(value: number): number {
   return Number.isFinite(value) && value >= 0 ? value : 0
 }
 
+export function computeTierValueMetrics(
+  year1Total: number,
+  totalAnnualProblemCost: number,
+): { netYear1Value: number; paybackMonths: number | null } {
+  const safeYear1 = nonNegative(year1Total)
+  const safeCost = nonNegative(totalAnnualProblemCost)
+  const netYear1Value = roundCurrency(safeCost - safeYear1)
+
+  if (safeCost <= 0) {
+    return { netYear1Value, paybackMonths: null }
+  }
+  if (safeYear1 <= 0) {
+    return { netYear1Value, paybackMonths: 0 }
+  }
+  return {
+    netYear1Value,
+    paybackMonths: roundCurrency((safeYear1 / safeCost) * MONTHS_PER_YEAR),
+  }
+}
+
 export function calculateRoi(
   inputs: RoiInputs,
   scenarioMode: ScenarioMode = 'realistic',
@@ -91,11 +111,18 @@ export function calculateTierPricing(
   const roiMultiple =
     rawYear1Total === 0 ? 0 : roundCurrency(totalAnnualProblemCost / rawYear1Total)
 
+  const { netYear1Value, paybackMonths } = computeTierValueMetrics(
+    rawYear1Total,
+    totalAnnualProblemCost,
+  )
+
   return {
     tierKey: tier.tierKey,
     buildFee,
     year1Total,
     roiMultiple,
+    netYear1Value,
+    paybackMonths,
     belowFloor: buildFee < floorPrice,
     aboveCeiling: year1Total > ceiling5x,
   }

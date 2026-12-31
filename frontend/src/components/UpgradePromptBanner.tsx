@@ -17,8 +17,8 @@ export function UpgradePromptBanner({
     ? 'White-label branding requires Pro'
     : 'Free plan limit reached (3 of 3 proposals)'
   const description = isBranding
-    ? 'Client proposals on the Free plan show subtle ValueAnchor attribution. Upgrade to Pro to hide branding on any proposal.'
-    : 'You have saved all 3 free proposals included in your account. Upgrade to Pro for unlimited proposals and white-label links.'
+    ? 'Client proposals on the Free plan show subtle ValueAnchor attribution. Upgrade to ValueAnchor Pro to hide branding on any proposal.'
+    : 'You have saved all 3 free proposals included in your account. Upgrade to ValueAnchor Pro for unlimited proposals and white-label links.'
 
   return (
     <div

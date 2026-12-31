@@ -5,12 +5,14 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AuthGateModal } from '../components/AuthGateModal.tsx'
-import { setUnauthorizedHandler } from './api.ts'
-import { clearBootstrapCache } from './storage.ts'
+import { identifyUser, resetAnalytics } from './analytics.ts'
+import { setSlowRequestHandler, setUnauthorizedHandler } from './api.ts'
+import { clearAllBuilderAutosaves, clearBootstrapCache } from './storage.ts'
 import { isSupabaseConfigured, supabase } from './supabase.ts'
 
 export type AuthModalMode = 'signin' | 'signup'
@@ -20,6 +22,7 @@ interface AuthContextValue {
   user: User | null
   authReady: boolean
   isConfigured: boolean
+  serverWaking: boolean
   openAuthModal: (mode?: AuthModalMode, reason?: string | null) => void
   closeAuthModal: () => void
   signOut: () => Promise<void>
@@ -31,9 +34,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate()
   const [session, setSession] = useState<Session | null>(null)
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured)
+  const [serverWaking, setServerWaking] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [modalMode, setModalMode] = useState<AuthModalMode>('signin')
   const [modalReason, setModalReason] = useState<string | null>(null)
+  const lastSignedInUserIdRef = useRef<string | null>(null)
+
+  const syncUserChange = useCallback((nextUserId: string | null) => {
+    if (nextUserId === null) {
+      // Transient expiry/sign-out event: drop bootstrap cache, preserve user-scoped autosaves
+      clearBootstrapCache()
+      return
+    }
+    if (
+      lastSignedInUserIdRef.current !== null &&
+      lastSignedInUserIdRef.current !== nextUserId
+    ) {
+      clearBootstrapCache()
+      clearAllBuilderAutosaves()
+    }
+    lastSignedInUserIdRef.current = nextUserId
+  }, [])
 
   const openAuthModal = useCallback(
     (mode: AuthModalMode = 'signin', reason: string | null = null) => {
@@ -51,6 +72,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     clearBootstrapCache()
+    clearAllBuilderAutosaves()
+    lastSignedInUserIdRef.current = null
+    resetAnalytics()
     if (supabase) {
       await supabase.auth.signOut().catch(() => {
         // Ignore sign-out network errors
@@ -68,14 +92,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     supabase.auth.getSession().then(({ data }) => {
       if (!active) return
-      setSession(data.session ?? null)
+      const nextSession = data.session ?? null
+      syncUserChange(nextSession?.user?.id ?? null)
+      setSession(nextSession)
+      if (nextSession?.user) {
+        identifyUser(nextSession.user.id, nextSession.user.email)
+      }
       setAuthReady(true)
     })
 
     const { data: listener } = supabase.auth.onAuthStateChange(
       (_event, nextSession) => {
         if (!active) return
+        syncUserChange(nextSession?.user?.id ?? null)
         setSession(nextSession ?? null)
+        if (nextSession?.user) {
+          identifyUser(nextSession.user.id, nextSession.user.email)
+        }
         setAuthReady(true)
       },
     )
@@ -84,16 +117,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       active = false
       listener.subscription.unsubscribe()
     }
-  }, [])
+  }, [syncUserChange])
 
   // Only clear session & prompt sign-in when API explicitly returns 401
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      // Preserve user-scoped autosaves across transient 401 expiry
+      clearBootstrapCache()
       setSession(null)
+      resetAnalytics()
       openAuthModal('signin', 'Your session expired. Sign in to continue.')
     })
     return () => setUnauthorizedHandler(null)
   }, [openAuthModal])
+
+  // Friendly cold-start notice when API requests take > 4 seconds
+  useEffect(() => {
+    setSlowRequestHandler((slow) => setServerWaking(slow))
+    return () => setSlowRequestHandler(null)
+  }, [])
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -101,11 +143,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       user: session?.user ?? null,
       authReady,
       isConfigured: isSupabaseConfigured,
+      serverWaking,
       openAuthModal,
       closeAuthModal,
       signOut,
     }),
-    [session, authReady, openAuthModal, closeAuthModal, signOut],
+    [session, authReady, serverWaking, openAuthModal, closeAuthModal, signOut],
   )
 
   return (

@@ -50,6 +50,39 @@ export function AuthGateModal({
 
   const getPostAuthPath = () => (hasRoiDraft() ? '/builder/new' : '/dashboard')
 
+  const handleForgotPassword = async () => {
+    setErrorMessage(null)
+    setNoticeMessage(null)
+
+    const trimmedEmail = email.trim()
+    if (!trimmedEmail) {
+      setErrorMessage('Enter your work email above, then click Forgot password.')
+      return
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setErrorMessage(
+        'Supabase auth is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to frontend/.env.',
+      )
+      return
+    }
+
+    setSubmitting(true)
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+        redirectTo: `${window.location.origin}/auth/callback`,
+      })
+      if (error) {
+        setErrorMessage(error.message)
+        return
+      }
+      setNoticeMessage(
+        `Password reset email sent to ${trimmedEmail}. Open the link to reset your password.`,
+      )
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault()
     setErrorMessage(null)
@@ -140,7 +173,9 @@ export function AuthGateModal({
       <div className="flex items-start justify-between gap-4">
         <div className="flex flex-col gap-2">
           <h2 id="auth-gate-title" className="text-heading font-bold">
-            {mode === 'signup' ? 'Create your account' : 'Sign in to your workspace'}
+            {mode === 'signup'
+              ? 'Create your ValueAnchor account'
+              : 'Sign in to ValueAnchor'}
           </h2>
           <p className="text-body text-[var(--ink-secondary)]">
             {reason ??
@@ -176,7 +211,7 @@ export function AuthGateModal({
             setNoticeMessage(null)
           }}
           className={[
-            'min-h-[44px] cursor-pointer rounded-md px-4 py-2 text-body font-medium transition-colors',
+            'min-h-[44px] cursor-pointer rounded-md px-3 py-2 text-meta font-medium transition-colors',
             method === 'password'
               ? 'bg-[var(--surface-1)] text-[var(--ink-primary)]'
               : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
@@ -193,7 +228,7 @@ export function AuthGateModal({
             setNoticeMessage(null)
           }}
           className={[
-            'min-h-[44px] cursor-pointer rounded-md px-4 py-2 text-body font-medium transition-colors',
+            'min-h-[44px] cursor-pointer rounded-md px-3 py-2 text-meta font-medium transition-colors',
             method === 'magic'
               ? 'bg-[var(--surface-1)] text-[var(--ink-primary)]'
               : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
@@ -204,10 +239,10 @@ export function AuthGateModal({
       </div>
 
       <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-1.5">
           <label
             htmlFor="auth-email"
-            className="text-body font-medium text-[var(--ink-primary)]"
+            className="text-meta font-medium text-[var(--ink-primary)]"
           >
             Work email
           </label>
@@ -224,13 +259,27 @@ export function AuthGateModal({
         </div>
 
         {method === 'password' ? (
-          <div className="flex flex-col gap-2">
-            <label
-              htmlFor="auth-password"
-              className="text-body font-medium text-[var(--ink-primary)]"
-            >
-              Password
-            </label>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="auth-password"
+                className="text-meta font-medium text-[var(--ink-primary)]"
+              >
+                Password
+              </label>
+              {mode === 'signin' ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    void handleForgotPassword()
+                  }}
+                  className="cursor-pointer text-meta font-medium text-[var(--color-accent-600)] underline decoration-1 underline-offset-4 hover:text-[var(--color-accent-700)]"
+                >
+                  Forgot password?
+                </button>
+              ) : null}
+            </div>
             <input
               id="auth-password"
               type="password"
@@ -283,7 +332,7 @@ export function AuthGateModal({
       </form>
 
       {method === 'password' ? (
-        <div className="flex items-center justify-center gap-2 text-body text-[var(--ink-secondary)]">
+        <div className="flex items-center justify-center gap-2 text-meta text-[var(--ink-secondary)]">
           <span>
             {mode === 'signup'
               ? 'Already have an account?'

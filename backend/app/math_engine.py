@@ -26,6 +26,23 @@ def round_decimal(value: Decimal) -> Decimal:
     return value.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
 
+def compute_tier_value_metrics(
+    year_1_total: Decimal,
+    total_annual_problem_cost: Decimal,
+) -> tuple[Decimal, Decimal | None]:
+    """Compute net Year-1 value and payback period in months."""
+    net_year_1_value = round_decimal(total_annual_problem_cost - year_1_total)
+    if total_annual_problem_cost <= Decimal("0"):
+        payback_months: Decimal | None = None
+    elif year_1_total <= Decimal("0"):
+        payback_months = Decimal("0.00")
+    else:
+        payback_months = round_decimal(
+            (year_1_total / total_annual_problem_cost) * MONTHS_PER_YEAR
+        )
+    return net_year_1_value, payback_months
+
+
 class ROIInputs(BaseModel):
     staff_count: Decimal = Field(ge=0)
     hours_per_week: Decimal = Field(ge=0)
@@ -63,6 +80,8 @@ class TierPricingOutput(BaseModel):
     build_fee: Decimal
     year_1_total: Decimal
     roi_multiple: Decimal
+    net_year_1_value: Decimal
+    payback_months: Decimal | None
     below_floor: bool
     above_ceiling: bool
 
@@ -125,7 +144,7 @@ def calculate_tier_pricing(
     ceiling_5x: NonNegativeDecimal,
     floor_price: NonNegativeDecimal,
 ) -> TierPricingOutput:
-    """Compute Year 1 investment, ROI multiple, and guardrail flags for a single tier."""
+    """Compute Year 1 investment, ROI multiple, net value, payback, and guardrails."""
     raw_year_1_total = (
         discovery_fee + tier.build_fee + (MONTHS_PER_YEAR * monthly_retainer)
     )
@@ -137,11 +156,18 @@ def calculate_tier_pricing(
     else:
         roi_multiple = round_decimal(total_annual_problem_cost / raw_year_1_total)
 
+    net_year_1_value, payback_months = compute_tier_value_metrics(
+        year_1_total=raw_year_1_total,
+        total_annual_problem_cost=total_annual_problem_cost,
+    )
+
     return TierPricingOutput(
         tier_key=tier.tier_key,
         build_fee=build_fee,
         year_1_total=year_1_total,
         roi_multiple=roi_multiple,
+        net_year_1_value=net_year_1_value,
+        payback_months=payback_months,
         below_floor=build_fee < floor_price,
         above_ceiling=year_1_total > ceiling_5x,
     )

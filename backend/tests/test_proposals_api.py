@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient
 from app import auth
 from app.main import create_app
 from app.routers import bootstrap as bootstrap_router
+from app.routers import profile as profile_router
 from app.routers import proposals as proposals_router
 from app.routers import public as public_router
+from app.services.email import EmailDeliveryError
 
 
 class _FakeResult:
@@ -29,6 +31,8 @@ class _FakeQuery:
         self._table_name = table_name
         self._action = "select"
         self._payload: Any = None
+        self._upsert_conflict: str | None = None
+        self._upsert_ignore_duplicates = False
         self._filters: list[tuple[str, str, Any]] = []
         self._order_col: str | None = None
         self._order_desc = False
@@ -45,6 +49,18 @@ class _FakeQuery:
         self._payload = payload
         return self
 
+    def upsert(
+        self,
+        payload: dict[str, Any] | list[dict[str, Any]],
+        on_conflict: str | None = None,
+        ignore_duplicates: bool = False,
+    ) -> "_FakeQuery":
+        self._action = "upsert"
+        self._payload = payload
+        self._upsert_conflict = on_conflict
+        self._upsert_ignore_duplicates = ignore_duplicates
+        return self
+
     def update(self, payload: dict[str, Any]) -> "_FakeQuery":
         self._action = "update"
         self._payload = payload
@@ -56,6 +72,14 @@ class _FakeQuery:
 
     def eq(self, column: str, value: Any) -> "_FakeQuery":
         self._filters.append(("eq", column, value))
+        return self
+
+    def neq(self, column: str, value: Any) -> "_FakeQuery":
+        self._filters.append(("neq", column, value))
+        return self
+
+    def is_(self, column: str, value: Any) -> "_FakeQuery":
+        self._filters.append(("is", column, value))
         return self
 
     def in_(self, column: str, values: list[Any]) -> "_FakeQuery":
@@ -75,6 +99,13 @@ class _FakeQuery:
         for op, col, val in self._filters:
             if op == "eq" and str(row.get(col)) != str(val):
                 return False
+            if op == "neq" and str(row.get(col)) == str(val):
+                return False
+            if op == "is":
+                if str(val).lower() == "null" and row.get(col) is not None:
+                    return False
+                if str(val).lower() != "null" and row.get(col) != val:
+                    return False
             if op == "in" and str(row.get(col)) not in {str(v) for v in val}:
                 return False
         return True
@@ -82,6 +113,35 @@ class _FakeQuery:
     def execute(self) -> _FakeResult:
         rows = self._store.setdefault(self._table_name, [])
         now_iso = datetime.now(timezone.utc).isoformat()
+
+        if self._action == "upsert":
+            items = (
+                self._payload if isinstance(self._payload, list) else [self._payload]
+            )
+            results: list[dict[str, Any]] = []
+            conflict_col = self._upsert_conflict or "id"
+            for item in items:
+                existing = next(
+                    (
+                        r
+                        for r in rows
+                        if str(r.get(conflict_col)) == str(item.get(conflict_col))
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    if not self._upsert_ignore_duplicates:
+                        existing.update(deepcopy(item))
+                    results.append(deepcopy(existing))
+                else:
+                    record = deepcopy(item)
+                    record.setdefault("id", str(uuid4()))
+                    if self._table_name == "profiles":
+                        record.setdefault("created_at", now_iso)
+                        record.setdefault("is_pro", False)
+                    rows.append(record)
+                    results.append(deepcopy(record))
+            return _FakeResult(results, count=len(results))
 
         if self._action == "insert":
             items = (
@@ -169,6 +229,26 @@ class FakeSupabaseClient:
 
     def table(self, name: str) -> _FakeQuery:
         return _FakeQuery(self.store, name)
+
+    def rpc(self, fn_name: str, params: dict[str, Any]) -> Any:
+        store = self.store
+
+        class _FakeRpcCall:
+            def execute(self) -> _FakeResult:
+                if fn_name == "increment_proposal_view":
+                    target_id = str(params["p_proposal_id"])
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    for row in store.get("proposals", []):
+                        if str(row.get("id")) == target_id:
+                            row["view_count"] = int(row.get("view_count", 0)) + 1
+                            row["last_viewed_at"] = now_iso
+                            if row.get("status") == "sent":
+                                row["status"] = "viewed"
+                            return _FakeResult([deepcopy(row)])
+                    return _FakeResult([])
+                raise NotImplementedError(fn_name)
+
+        return _FakeRpcCall()
 
 
 def _sample_proposal_payload(
@@ -281,7 +361,13 @@ def api_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     mock_track_viewed = MagicMock(return_value=True)
     mock_track_accepted = MagicMock(return_value=True)
 
-    for module in (auth, bootstrap_router, proposals_router, public_router):
+    for module in (
+        auth,
+        bootstrap_router,
+        profile_router,
+        proposals_router,
+        public_router,
+    ):
         monkeypatch.setattr(module, "get_supabase_client", lambda: fake_db)
 
     monkeypatch.setattr(proposals_router, "send_proposal_email", mock_send_proposal)
@@ -470,6 +556,7 @@ def test_public_view_strips_private_fields_and_forces_branding_for_free(
     raw_text = pub_resp.text
 
     assert "floor_price" not in raw_text
+    assert "ceiling_5x" not in raw_text
     assert "gut_estimate_hours" not in raw_text
     assert "target_hourly_rate" not in raw_text
     assert "below_floor" not in raw_text
@@ -481,6 +568,8 @@ def test_public_view_strips_private_fields_and_forces_branding_for_free(
     assert pub_json["agency_name"] == "Alice Agency"
     assert pub_json["booking_url"] == "https://cal.com/agency/kickoff"
     assert pub_json["status"] == "viewed"
+    assert pub_json["tiers"][0]["net_year_1_value"] is not None
+    assert pub_json["tiers"][0]["payback_months"] is not None
     assert api_env["mock_track_viewed"].call_count == 1
 
     # Confirm view_count and last_viewed_at updated
@@ -539,3 +628,369 @@ def test_public_accept_marks_accepted_and_triggers_email_and_analytics(
     assert notify_args[1] == "Jane CEO"
     assert notify_args[2] == "Growth"
     assert f"/p/{slug}" in notify_args[3]
+    notify_kwargs = api_env["mock_send_acceptance"].call_args.kwargs
+    assert notify_kwargs["year_1_total"] is not None
+    assert notify_kwargs["roi_multiple"] is not None
+    assert notify_kwargs["payback_months"] is not None
+
+    # Duplicate acceptance returns 409 Conflict and sends only 1 notification email
+    second_accept = client.post(
+        f"/api/public/proposals/{slug}/accept",
+        json={"tier_id": core_tier["id"], "client_name": "Jane CEO"},
+    )
+    assert second_accept.status_code == 409
+    assert second_accept.json()["detail"] == "PROPOSAL_ALREADY_ACCEPTED"
+    assert api_env["mock_send_acceptance"].call_count == 1
+
+
+def test_owner_preview_skips_view_count_and_analytics(api_env: dict[str, Any]) -> None:
+    client: TestClient = api_env["client"]
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    assert created.status_code == 201
+    proposal = created.json()
+    slug = proposal["slug"]
+    prop_id = proposal["id"]
+
+    # Mark sent first so we can verify preview doesn't transition status to viewed
+    for row in api_env["db"].store["proposals"]:
+        if row["id"] == prop_id:
+            row["status"] = "sent"
+
+    preview_resp = client.get(
+        f"/api/public/proposals/{slug}?preview=1",
+        headers=api_env["headers_a"],
+    )
+    assert preview_resp.status_code == 200
+    assert preview_resp.json()["status"] == "sent"
+    assert api_env["mock_track_viewed"].call_count == 0
+
+    owner_check = client.get(f"/api/proposals/{prop_id}", headers=api_env["headers_a"])
+    assert owner_check.json()["view_count"] == 0
+
+    # Unauthenticated ?preview=1 still counts as a real view
+    unauth_preview = client.get(f"/api/public/proposals/{slug}?preview=1")
+    assert unauth_preview.status_code == 200
+    assert unauth_preview.json()["status"] == "viewed"
+    assert api_env["mock_track_viewed"].call_count == 1
+
+    # Non-owner using preview=1 still counts as a real view
+    non_owner_preview = client.get(
+        f"/api/public/proposals/{slug}?preview=1",
+        headers=api_env["headers_b"],
+    )
+    assert non_owner_preview.status_code == 200
+    assert non_owner_preview.json()["status"] == "viewed"
+    assert api_env["mock_track_viewed"].call_count == 2
+
+    owner_after = client.get(f"/api/proposals/{prop_id}", headers=api_env["headers_a"])
+    assert owner_after.json()["view_count"] == 2
+
+
+def test_accepted_proposal_locked_for_patch_and_send(api_env: dict[str, Any]) -> None:
+    client: TestClient = api_env["client"]
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    proposal = created.json()
+    prop_id = proposal["id"]
+    slug = proposal["slug"]
+    core_tier = next(t for t in proposal["tiers"] if t["tier_key"] == "core")
+
+    accept_resp = client.post(
+        f"/api/public/proposals/{slug}/accept",
+        json={"tier_id": core_tier["id"]},
+    )
+    assert accept_resp.status_code == 200
+
+    patch_resp = client.patch(
+        f"/api/proposals/{prop_id}",
+        headers=api_env["headers_a"],
+        json={"client_name": "Should Fail"},
+    )
+    assert patch_resp.status_code == 409
+    assert patch_resp.json()["detail"] == "PROPOSAL_LOCKED_ACCEPTED"
+
+    send_resp = client.post(
+        f"/api/proposals/{prop_id}/send",
+        headers=api_env["headers_a"],
+    )
+    assert send_resp.status_code == 409
+    assert send_resp.json()["detail"] == "PROPOSAL_ALREADY_ACCEPTED"
+
+
+def test_send_email_failure_returns_502_and_preserves_viewed_status(
+    api_env: dict[str, Any],
+) -> None:
+    client: TestClient = api_env["client"]
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    prop_id = created.json()["id"]
+
+    api_env["mock_send_proposal"].side_effect = EmailDeliveryError("boom")
+    fail_resp = client.post(
+        f"/api/proposals/{prop_id}/send",
+        headers=api_env["headers_a"],
+    )
+    assert fail_resp.status_code == 502
+    assert fail_resp.json()["detail"] == "EMAIL_DELIVERY_FAILED"
+    assert api_env["mock_track_sent"].call_count == 0
+
+    owner_check = client.get(f"/api/proposals/{prop_id}", headers=api_env["headers_a"])
+    assert owner_check.json()["status"] == "draft"
+
+    # Now succeed, but simulate already-viewed proposal — status must NOT downgrade
+    api_env["mock_send_proposal"].side_effect = None
+    api_env["mock_send_proposal"].return_value = True
+    for row in api_env["db"].store["proposals"]:
+        if row["id"] == prop_id:
+            row["status"] = "viewed"
+
+    ok_resp = client.post(
+        f"/api/proposals/{prop_id}/send",
+        headers=api_env["headers_a"],
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == "viewed"
+    assert api_env["mock_send_proposal"].call_args.args[4] == "alice@agency.com"
+
+
+def test_duplicate_proposal_clones_and_enforces_free_limit(
+    api_env: dict[str, Any],
+) -> None:
+    client: TestClient = api_env["client"]
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(client_name="Original Co"),
+    )
+    assert created.status_code == 201
+    orig = created.json()
+
+    # Cross-owner duplicate attempt is blocked (IDOR -> 404)
+    idor_dup = client.post(
+        f"/api/proposals/{orig['id']}/duplicate",
+        headers=api_env["headers_b"],
+    )
+    assert idor_dup.status_code == 404
+
+    dup_resp = client.post(
+        f"/api/proposals/{orig['id']}/duplicate",
+        headers=api_env["headers_a"],
+    )
+    assert dup_resp.status_code == 201
+    dup = dup_resp.json()
+    assert dup["id"] != orig["id"]
+    assert dup["slug"] != orig["slug"]
+    assert dup["client_name"] == "Original Co (Copy)"
+    assert dup["status"] == "draft"
+    assert dup["view_count"] == 0
+    assert dup["accepted_tier_id"] is None
+    assert len(dup["tiers"]) == 3
+
+    # Create 3rd proposal -> free limit reached; duplicate must return 403
+    third = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(client_name="Third Co"),
+    )
+    assert third.status_code == 201
+
+    blocked = client.post(
+        f"/api/proposals/{orig['id']}/duplicate",
+        headers=api_env["headers_a"],
+    )
+    assert blocked.status_code == 403
+    assert blocked.json()["detail"] == "PRO_LIMIT_REACHED"
+
+
+def test_profile_patch_updates_allowed_fields_and_forbids_is_pro(
+    api_env: dict[str, Any],
+) -> None:
+    client: TestClient = api_env["client"]
+
+    bad_resp = client.patch(
+        "/api/profile",
+        headers=api_env["headers_a"],
+        json={"is_pro": True},
+    )
+    assert bad_resp.status_code == 422
+
+    ok_resp = client.patch(
+        "/api/profile",
+        headers=api_env["headers_a"],
+        json={
+            "agency_name": "Alice Automation Lab",
+            "default_hourly_rate": 175,
+            "default_currency": "EUR",
+            "default_booking_url": "https://cal.com/alice/intro",
+        },
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["agency_name"] == "Alice Automation Lab"
+    assert body["default_hourly_rate"] == "175.00"
+    assert body["default_currency"] == "EUR"
+    assert body["default_booking_url"] == "https://cal.com/alice/intro"
+    assert body["is_pro"] is False
+
+
+def test_security_headers_and_strict_validation(api_env: dict[str, Any]) -> None:
+    client: TestClient = api_env["client"]
+    health = client.get("/api/health")
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert health.headers["x-frame-options"] == "DENY"
+
+    # Bad booking URL (no dot in hostname)
+    bad_url = _sample_proposal_payload(booking_url="https://localhost/book")
+    assert (
+        client.post(
+            "/api/proposals", headers=api_env["headers_a"], json=bad_url
+        ).status_code
+        == 422
+    )
+
+    # Multiple recommended tiers rejected
+    two_rec = _sample_proposal_payload()
+    two_rec["tiers"][0]["is_recommended"] = True
+    assert (
+        client.post(
+            "/api/proposals", headers=api_env["headers_a"], json=two_rec
+        ).status_code
+        == 422
+    )
+
+    # Invalid client_email rejected
+    bad_email = _sample_proposal_payload()
+    bad_email["client_email"] = "not-an-email"
+    assert (
+        client.post(
+            "/api/proposals", headers=api_env["headers_a"], json=bad_email
+        ).status_code
+        == 422
+    )
+
+    # Oversized deliverables list (> 15) rejected
+    too_many_deliverables = _sample_proposal_payload()
+    too_many_deliverables["tiers"][0]["deliverables"] = [
+        f"Deliverable {i}" for i in range(16)
+    ]
+    assert (
+        client.post(
+            "/api/proposals",
+            headers=api_env["headers_a"],
+            json=too_many_deliverables,
+        ).status_code
+        == 422
+    )
+
+    # Oversized FAQ list (> 12) rejected
+    too_many_faqs = _sample_proposal_payload()
+    too_many_faqs["faq_items"] = [
+        {"question": f"Q{i}?", "answer": f"A{i}."} for i in range(13)
+    ]
+    assert (
+        client.post(
+            "/api/proposals",
+            headers=api_env["headers_a"],
+            json=too_many_faqs,
+        ).status_code
+        == 422
+    )
+
+
+def test_legacy_long_faq_reads_cleanly_while_writes_enforced(
+    api_env: dict[str, Any],
+) -> None:
+    client: TestClient = api_env["client"]
+    db: FakeSupabaseClient = api_env["db"]
+
+    # New write with 1,600-char FAQ answer is rejected with 422
+    long_answer = "x" * 1600
+    bad_payload = _sample_proposal_payload()
+    bad_payload["faq_items"] = [{"question": "Long?", "answer": long_answer}]
+    bad_resp = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=bad_payload,
+    )
+    assert bad_resp.status_code == 422
+
+    # Create valid proposal, then simulate legacy DB row with 1,600-char FAQ answer
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    assert created.status_code == 201
+    prop_id = created.json()["id"]
+    slug = created.json()["slug"]
+
+    for row in db.store["proposals"]:
+        if row["id"] == prop_id:
+            row["faq_items"] = [{"question": "Legacy?", "answer": long_answer}]
+
+    owner_resp = client.get(f"/api/proposals/{prop_id}", headers=api_env["headers_a"])
+    assert owner_resp.status_code == 200
+    assert len(owner_resp.json()["faq_items"][0]["answer"]) == 1600
+
+    pub_resp = client.get(f"/api/public/proposals/{slug}")
+    assert pub_resp.status_code == 200
+    assert len(pub_resp.json()["faq_items"][0]["answer"]) == 1600
+
+
+def test_patch_returns_409_when_db_trigger_raises_locked_accepted(
+    api_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: TestClient = api_env["client"]
+    db: FakeSupabaseClient = api_env["db"]
+
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    assert created.status_code == 201
+    prop_id = created.json()["id"]
+    original_table = db.table
+
+    def _race_table(name: str) -> Any:
+        q = original_table(name)
+        if name == "proposals":
+            orig_execute = q.execute
+
+            def _locked_execute() -> Any:
+                if q._action == "update":
+                    raise RuntimeError("PROPOSAL_LOCKED_ACCEPTED")
+                return orig_execute()
+
+            q.execute = _locked_execute  # type: ignore[method-assign]
+        return q
+
+    monkeypatch.setattr(db, "table", _race_table)
+
+    patch_resp = client.patch(
+        f"/api/proposals/{prop_id}",
+        headers=api_env["headers_a"],
+        json={"client_name": "Raced Edit"},
+    )
+    assert patch_resp.status_code == 409
+    assert patch_resp.json()["detail"] == "PROPOSAL_LOCKED_ACCEPTED"
+
+    # Confirm tiers were untouched
+    tier_names = {
+        t["name"]
+        for t in db.store["proposal_tiers"]
+        if str(t["proposal_id"]) == prop_id
+    }
+    assert tier_names == {"Starter", "Growth", "Scale"}

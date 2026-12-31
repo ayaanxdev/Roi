@@ -16,9 +16,12 @@ export function VerticalPresetBar({
   onSelectCurrency,
 }: VerticalPresetBarProps) {
   return (
-    <section aria-label="Industry presets and currency" className="flex flex-col gap-3">
+    <section
+      aria-label="Industry presets and currency"
+      className="flex flex-col gap-3"
+    >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-body font-medium text-[var(--ink-secondary)]">
+        <p className="text-meta font-medium text-[var(--ink-secondary)]">
           Start from an industry benchmark
         </p>
 
@@ -36,7 +39,7 @@ export function VerticalPresetBar({
                 aria-pressed={isActive}
                 onClick={() => onSelectCurrency(code)}
                 className={[
-                  'min-h-[40px] w-auto cursor-pointer rounded-md border-2 px-4 py-2 text-body font-medium transition-colors',
+                  'min-h-[40px] w-auto cursor-pointer rounded-md border-2 px-4 py-1.5 text-meta font-medium transition-colors',
                   isActive
                     ? 'border-transparent bg-[var(--surface-1)] text-[var(--ink-primary)]'
                     : 'border-transparent bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
@@ -49,7 +52,7 @@ export function VerticalPresetBar({
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-nowrap gap-2.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
         {VERTICAL_PRESETS.map((preset) => {
           const isSelected = preset.id === selectedPresetId
           return (
@@ -59,9 +62,9 @@ export function VerticalPresetBar({
               aria-pressed={isSelected}
               onClick={() => onSelectPreset(preset)}
               className={[
-                'min-h-[48px] w-auto cursor-pointer rounded-lg border-2 px-6 py-3 text-body font-medium transition-colors',
+                'min-h-[44px] w-auto shrink-0 cursor-pointer whitespace-nowrap rounded-lg border-2 px-5 py-2.5 text-body font-medium transition-colors',
                 isSelected
-                  ? 'border-transparent bg-[var(--color-accent-500)] text-white hover:bg-[var(--color-accent-600)]'
+                  ? 'border-transparent bg-[var(--ink-primary)] text-white hover:opacity-90'
                   : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--ink-primary)] hover:border-[var(--border-control)]',
               ].join(' ')}
             >

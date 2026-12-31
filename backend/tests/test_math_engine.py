@@ -79,8 +79,53 @@ def test_calculate_tier_pricing_zero_year_1_total_returns_zero_roi() -> None:
 
     assert tier_out.year_1_total == Decimal("0.00")
     assert tier_out.roi_multiple == Decimal("0.00")
+    assert tier_out.net_year_1_value == Decimal("100000.00")
+    assert tier_out.payback_months == Decimal("0.00")
     assert tier_out.below_floor is True
     assert tier_out.above_ceiling is False
+
+
+def test_calculate_tier_pricing_zero_problem_cost_payback_is_none() -> None:
+    tier_out = calculate_tier_pricing(
+        tier=TierPricingInput(tier_key="core", build_fee=Decimal("5000")),
+        discovery_fee=Decimal("0"),
+        monthly_retainer=Decimal("0"),
+        total_annual_problem_cost=Decimal("0.00"),
+        ceiling_5x=Decimal("0.00"),
+        floor_price=Decimal("2000.00"),
+    )
+    assert tier_out.net_year_1_value == Decimal("-5000.00")
+    assert tier_out.payback_months is None
+
+
+def test_calculate_tier_pricing_net_value_and_payback_rounding() -> None:
+    tier_out = calculate_tier_pricing(
+        tier=TierPricingInput(tier_key="core", build_fee=Decimal("15000")),
+        discovery_fee=Decimal("1500"),
+        monthly_retainer=Decimal("500"),
+        total_annual_problem_cost=Decimal("110000.00"),
+        ceiling_5x=Decimal("22000.00"),
+        floor_price=Decimal("12000.00"),
+    )
+    # year_1_total = 22500.00, net = 87500.00
+    # payback = (22500 / 110000) * 12 = 2.4545... -> 2.45
+    assert tier_out.year_1_total == Decimal("22500.00")
+    assert tier_out.net_year_1_value == Decimal("87500.00")
+    assert tier_out.payback_months == Decimal("2.45")
+
+
+def test_payback_months_round_half_up_midpoint() -> None:
+    # (1 / 2400) * 12 = 0.005 -> 0.01 (ROUND_HALF_UP, not banker's 0.00)
+    tier_out = calculate_tier_pricing(
+        tier=TierPricingInput(tier_key="small", build_fee=Decimal("1")),
+        discovery_fee=Decimal("0"),
+        monthly_retainer=Decimal("0"),
+        total_annual_problem_cost=Decimal("2400.00"),
+        ceiling_5x=Decimal("480.00"),
+        floor_price=Decimal("0.00"),
+    )
+    assert tier_out.net_year_1_value == Decimal("2399.00")
+    assert tier_out.payback_months == Decimal("0.01")
 
 
 def test_calculate_tier_pricing_guardrail_flags() -> None:

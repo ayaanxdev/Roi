@@ -1,32 +1,27 @@
-# React + TypeScript + Vite
+# ValueAnchor Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React 19 + TypeScript + Vite + Tailwind CSS v4 frontend for **ValueAnchor** (ROI Calculator, 3-Tier Proposal Builder, Dashboard, and Client Proposal View).
 
-Currently, two official plugins are available:
+## Routes
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- `/` — Public ROI Calculator with vertical presets, currency scaling (`USD | INR | EUR`), scenario assumptions, and shareable URL state.
+- `/auth/callback` — Supabase Auth redirect handler (magic link, password sign-up, password reset).
+- `/dashboard` — Authenticated pipeline summary, status filtering, SWR-cached proposal table/cards, copy link, and duplicate actions.
+- `/builder/new` & `/builder/:id` — 3-part commercial proposal editor ("Map It / Build It / Run It") with internal-only Floor/Ceiling guardrails, autosave, and accepted-proposal lock.
+- `/p/:slug` — Shareable client-facing proposal view with interactive scenario toggle, net Year-1 value, payback period, print/PDF styling, and atomic tier acceptance. Supports `?preview=1` for owners.
+- `/privacy` & `/terms` — Static legal pages.
 
-## React Compiler
+## Local Development
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+cp .env.example .env
+npm install
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Scripts
+
+- `npm run dev` — Start Vite dev server (`http://localhost:5173`).
+- `npm run lint` — Run Oxlint checks.
+- `npx tsc -b` — Strict TypeScript project build check.
+- `npm run build` — Type-check and build production bundle with code-split vendor chunks.
