@@ -5,13 +5,14 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AuthGateModal } from '../components/AuthGateModal.tsx'
 import { identifyUser, resetAnalytics } from './analytics.ts'
 import { setSlowRequestHandler, setUnauthorizedHandler } from './api.ts'
-import { clearBootstrapCache } from './storage.ts'
+import { clearAllBuilderAutosaves, clearBootstrapCache } from './storage.ts'
 import { isSupabaseConfigured, supabase } from './supabase.ts'
 
 export type AuthModalMode = 'signin' | 'signup'
@@ -37,6 +38,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [modalOpen, setModalOpen] = useState(false)
   const [modalMode, setModalMode] = useState<AuthModalMode>('signin')
   const [modalReason, setModalReason] = useState<string | null>(null)
+  const previousUserIdRef = useRef<string | null>(null)
+
+  const syncUserChange = useCallback((nextUserId: string | null) => {
+    if (
+      previousUserIdRef.current !== null &&
+      previousUserIdRef.current !== nextUserId
+    ) {
+      clearBootstrapCache()
+      clearAllBuilderAutosaves()
+    }
+    previousUserIdRef.current = nextUserId
+  }, [])
 
   const openAuthModal = useCallback(
     (mode: AuthModalMode = 'signin', reason: string | null = null) => {
@@ -54,6 +67,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     clearBootstrapCache()
+    clearAllBuilderAutosaves()
+    previousUserIdRef.current = null
     resetAnalytics()
     if (supabase) {
       await supabase.auth.signOut().catch(() => {
@@ -73,6 +88,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     supabase.auth.getSession().then(({ data }) => {
       if (!active) return
       const nextSession = data.session ?? null
+      syncUserChange(nextSession?.user?.id ?? null)
       setSession(nextSession)
       if (nextSession?.user) {
         identifyUser(nextSession.user.id, nextSession.user.email)
@@ -83,6 +99,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { data: listener } = supabase.auth.onAuthStateChange(
       (_event, nextSession) => {
         if (!active) return
+        syncUserChange(nextSession?.user?.id ?? null)
         setSession(nextSession ?? null)
         if (nextSession?.user) {
           identifyUser(nextSession.user.id, nextSession.user.email)
@@ -95,11 +112,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       active = false
       listener.subscription.unsubscribe()
     }
-  }, [])
+  }, [syncUserChange])
 
   // Only clear session & prompt sign-in when API explicitly returns 401
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      clearBootstrapCache()
+      clearAllBuilderAutosaves()
+      previousUserIdRef.current = null
       setSession(null)
       resetAnalytics()
       openAuthModal('signin', 'Your session expired. Sign in to continue.')

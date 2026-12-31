@@ -110,8 +110,8 @@ function toSavePayload(draft: ProposalDraft): ProposalSavePayload {
   }
 }
 
-function syncProposalIntoCache(saved: ProposalRecord): void {
-  const cached = readBootstrapCache()
+function syncProposalIntoCache(userId: string, saved: ProposalRecord): void {
+  const cached = readBootstrapCache(userId)
   if (!cached) return
   const exists = cached.proposals.some((item) => item.id === saved.id)
   const nextProposals = exists
@@ -123,8 +123,8 @@ function syncProposalIntoCache(saved: ProposalRecord): void {
   })
 }
 
-function removeProposalFromCache(proposalId: string): void {
-  const cached = readBootstrapCache()
+function removeProposalFromCache(userId: string, proposalId: string): void {
+  const cached = readBootstrapCache(userId)
   if (!cached) return
   writeBootstrapCache({
     ...cached,
@@ -136,19 +136,30 @@ export function ProposalBuilderPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const { user, authReady } = useAuth()
+  const userId = user?.id ?? null
   const isNew = !id || id === 'new'
   const autosaveKey = isNew ? 'new' : id
 
-  const [profile, setProfile] = useState<ProfileRecord | null>(
-    () => readBootstrapCache()?.profile ?? null,
+  const currentUserIdRef = useRef<string | null>(userId)
+  const profileRequestSeqRef = useRef(0)
+  const skipLoadForIdRef = useRef<string | null>(null)
+
+  const [profile, setProfile] = useState<ProfileRecord | null>(() =>
+    userId ? (readBootstrapCache(userId)?.profile ?? null) : null,
   )
   const [savedProposal, setSavedProposal] = useState<ProposalRecord | null>(null)
   const [draft, setDraft] = useState<ProposalDraft>(() =>
-    createInitialDraft(readRoiDraft(), readBootstrapCache()?.profile ?? null),
+    createInitialDraft(
+      readRoiDraft(),
+      userId ? (readBootstrapCache(userId)?.profile ?? null) : null,
+    ),
   )
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
     JSON.stringify(
-      createInitialDraft(readRoiDraft(), readBootstrapCache()?.profile ?? null),
+      createInitialDraft(
+        readRoiDraft(),
+        userId ? (readBootstrapCache(userId)?.profile ?? null) : null,
+      ),
     ),
   )
   const [loading, setLoading] = useState<boolean>(!isNew)
@@ -166,6 +177,15 @@ export function ProposalBuilderPage() {
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [restoredFromAutosave, setRestoredFromAutosave] = useState(false)
   const baseDraftRef = useRef<ProposalDraft | null>(null)
+  const latestDraftRef = useRef<ProposalDraft>(draft)
+
+  useEffect(() => {
+    currentUserIdRef.current = userId
+  }, [userId])
+
+  useEffect(() => {
+    latestDraftRef.current = draft
+  }, [draft])
 
   const isLocked = savedProposal?.status === 'accepted'
   const isDirty = useMemo(
@@ -173,18 +193,33 @@ export function ProposalBuilderPage() {
     [draft, savedSnapshot, loading, isLocked],
   )
 
-  // Skip redundant getBootstrap() if cache already exists
+  // Skip redundant getBootstrap() if cache for this exact user already exists
   useEffect(() => {
-    if (!authReady || !user) return
-    const cached = readBootstrapCache()
-    if (cached?.profile) {
+    if (!authReady) return
+    if (!userId) {
+      profileRequestSeqRef.current += 1
+      setProfile(null)
+      return
+    }
+    const cached = readBootstrapCache(userId)
+    if (cached?.profile && cached.profile.id === userId) {
       setProfile(cached.profile)
       return
     }
+
     let active = true
+    const seq = (profileRequestSeqRef.current += 1)
+    const requestUserId = userId
     getBootstrap()
       .then((data) => {
-        if (!active) return
+        if (
+          !active ||
+          seq !== profileRequestSeqRef.current ||
+          currentUserIdRef.current !== requestUserId ||
+          data.profile.id !== requestUserId
+        ) {
+          return
+        }
         setProfile(data.profile)
         writeBootstrapCache(data)
       })
@@ -194,19 +229,20 @@ export function ProposalBuilderPage() {
     return () => {
       active = false
     }
-  }, [authReady, user])
+  }, [authReady, userId])
 
-  // Load existing proposal or hydrate new draft (plus autosave restore check)
+  // Load existing proposal or hydrate new draft (user-scoped autosave restore)
   useEffect(() => {
-    if (!authReady || !user) return
+    if (!authReady || !userId) return
+    const requestUserId = userId
 
     if (isNew) {
       const base = createInitialDraft(
         readRoiDraft(),
-        readBootstrapCache()?.profile ?? null,
+        readBootstrapCache(requestUserId)?.profile ?? null,
       )
       baseDraftRef.current = base
-      const autosaved = readBuilderAutosave('new')
+      const autosaved = readBuilderAutosave(requestUserId, 'new')
       if (autosaved) {
         setDraft(autosaved.draft)
         setSavedSnapshot(JSON.stringify(base))
@@ -224,6 +260,11 @@ export function ProposalBuilderPage() {
       return
     }
 
+    if (skipLoadForIdRef.current === id) {
+      skipLoadForIdRef.current = null
+      return
+    }
+
     let active = true
     setLoading(true)
     setErrorMessage(null)
@@ -231,13 +272,19 @@ export function ProposalBuilderPage() {
 
     getProposal(id)
       .then((record) => {
-        if (!active) return
+        if (
+          !active ||
+          currentUserIdRef.current !== requestUserId ||
+          record.owner_id !== requestUserId
+        ) {
+          return
+        }
         const base = proposalRecordToDraft(record)
         baseDraftRef.current = base
         setSavedProposal(record)
         setSavedSnapshot(JSON.stringify(base))
         if (record.status !== 'accepted') {
-          const autosaved = readBuilderAutosave(id)
+          const autosaved = readBuilderAutosave(requestUserId, id)
           if (
             autosaved &&
             JSON.stringify(autosaved.draft) !== JSON.stringify(base)
@@ -252,7 +299,7 @@ export function ProposalBuilderPage() {
         setRestoredFromAutosave(false)
       })
       .catch((error: unknown) => {
-        if (!active) return
+        if (!active || currentUserIdRef.current !== requestUserId) return
         if (error instanceof ApiError && error.status === 401) return
         setIsNetworkError(error instanceof ApiError && error.isNetworkError)
         setErrorMessage(
@@ -262,23 +309,26 @@ export function ProposalBuilderPage() {
         )
       })
       .finally(() => {
-        if (!active) return
+        if (!active || currentUserIdRef.current !== requestUserId) return
         setLoading(false)
       })
 
     return () => {
       active = false
     }
-  }, [authReady, user, id, isNew, loadRetryToken])
+  }, [authReady, userId, id, isNew, loadRetryToken])
 
-  // Debounced localStorage autosave when dirty
+  // Debounced user-scoped localStorage autosave when dirty
   useEffect(() => {
-    if (!isDirty) return
+    if (!isDirty || !userId) return
+    const saveUserId = userId
     const timer = window.setTimeout(() => {
-      writeBuilderAutosave(autosaveKey, draft)
+      if (currentUserIdRef.current === saveUserId) {
+        writeBuilderAutosave(saveUserId, autosaveKey, draft)
+      }
     }, 600)
     return () => window.clearTimeout(timer)
-  }, [draft, isDirty, autosaveKey])
+  }, [draft, isDirty, userId, autosaveKey])
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
@@ -391,7 +441,9 @@ export function ProposalBuilderPage() {
   }
 
   const handleDiscardAutosave = () => {
-    clearBuilderAutosave(autosaveKey)
+    if (userId) {
+      clearBuilderAutosave(userId, autosaveKey)
+    }
     if (baseDraftRef.current) {
       setDraft(baseDraftRef.current)
     }
@@ -400,17 +452,25 @@ export function ProposalBuilderPage() {
   }
 
   const handleDuplicateRevision = async () => {
-    if (!savedProposal) return
+    if (!savedProposal || !userId) return
+    const requestUserId = userId
     setDuplicating(true)
     setErrorMessage(null)
     setUpgradePrompt(null)
     try {
       const cloned = await duplicateProposal(savedProposal.id)
+      if (
+        currentUserIdRef.current !== requestUserId ||
+        cloned.owner_id !== requestUserId
+      ) {
+        return
+      }
       trackEvent('proposal_duplicated', { proposal_id: cloned.id })
-      syncProposalIntoCache(cloned)
+      syncProposalIntoCache(requestUserId, cloned)
       setToastMessage('Created editable draft revision.')
       navigate(`/builder/${cloned.id}`)
     } catch (error: unknown) {
+      if (currentUserIdRef.current !== requestUserId) return
       if (error instanceof ApiError && error.code === 'PRO_LIMIT_REACHED') {
         setUpgradePrompt('PRO_LIMIT_REACHED')
       } else {
@@ -421,12 +481,14 @@ export function ProposalBuilderPage() {
         )
       }
     } finally {
-      setDuplicating(false)
+      if (currentUserIdRef.current === requestUserId) {
+        setDuplicating(false)
+      }
     }
   }
 
   const handleSave = async () => {
-    if (isLocked) return
+    if (isLocked || !userId) return
     setErrorMessage(null)
     setUpgradePrompt(null)
 
@@ -441,35 +503,72 @@ export function ProposalBuilderPage() {
       return
     }
 
+    const submittedUserId = userId
+    const submittedAutosaveKey = autosaveKey
+    const submittedSnapshot = JSON.stringify(draft)
+    const wasNew = !savedProposal
+
     setSaving(true)
     try {
       const payload = toSavePayload(draft)
-      if (savedProposal) {
-        const updated = await updateProposal(savedProposal.id, payload)
-        const nextDraft = proposalRecordToDraft(updated)
-        setSavedProposal(updated)
-        setDraft(nextDraft)
-        setSavedSnapshot(JSON.stringify(nextDraft))
-        baseDraftRef.current = nextDraft
-        clearBuilderAutosave(autosaveKey)
-        setRestoredFromAutosave(false)
-        syncProposalIntoCache(updated)
-        setToastMessage('Proposal saved.')
-      } else {
-        const created = await createProposal(payload)
-        const nextDraft = proposalRecordToDraft(created)
+      const persisted = wasNew
+        ? await createProposal(payload)
+        : await updateProposal(savedProposal.id, payload)
+
+      if (
+        currentUserIdRef.current !== submittedUserId ||
+        persisted.owner_id !== submittedUserId
+      ) {
+        return
+      }
+
+      const serverDraft = proposalRecordToDraft(persisted)
+      setSavedProposal(persisted)
+      setSavedSnapshot(JSON.stringify(serverDraft))
+      baseDraftRef.current = serverDraft
+      syncProposalIntoCache(submittedUserId, persisted)
+
+      if (wasNew) {
         clearRoiDraft()
-        clearBuilderAutosave('new')
-        setSavedProposal(created)
-        setDraft(nextDraft)
-        setSavedSnapshot(JSON.stringify(nextDraft))
-        baseDraftRef.current = nextDraft
+      }
+
+      const editedDuringSave =
+        JSON.stringify(latestDraftRef.current) !== submittedSnapshot
+
+      if (editedDuringSave) {
+        // Preserve newer in-memory edits and migrate autosave key if transitioning from new -> id
+        if (wasNew) {
+          writeBuilderAutosave(
+            submittedUserId,
+            persisted.id,
+            latestDraftRef.current,
+          )
+          clearBuilderAutosave(submittedUserId, 'new')
+          skipLoadForIdRef.current = persisted.id
+          navigate(`/builder/${persisted.id}`, { replace: true })
+        } else {
+          writeBuilderAutosave(
+            submittedUserId,
+            persisted.id,
+            latestDraftRef.current,
+          )
+        }
+        setToastMessage('Saved earlier version — your newer edits are kept.')
+      } else {
+        setDraft(serverDraft)
+        clearBuilderAutosave(submittedUserId, submittedAutosaveKey)
+        if (wasNew) {
+          clearBuilderAutosave(submittedUserId, persisted.id)
+          skipLoadForIdRef.current = persisted.id
+          navigate(`/builder/${persisted.id}`, { replace: true })
+          setToastMessage('Proposal created and saved.')
+        } else {
+          setToastMessage('Proposal saved.')
+        }
         setRestoredFromAutosave(false)
-        syncProposalIntoCache(created)
-        setToastMessage('Proposal created and saved.')
-        navigate(`/builder/${created.id}`, { replace: true })
       }
     } catch (error: unknown) {
+      if (currentUserIdRef.current !== submittedUserId) return
       if (error instanceof ApiError) {
         if (error.status === 401) return
         if (
@@ -484,28 +583,35 @@ export function ProposalBuilderPage() {
         setErrorMessage('Could not save proposal. Please try again.')
       }
     } finally {
-      setSaving(false)
+      if (currentUserIdRef.current === submittedUserId) {
+        setSaving(false)
+      }
     }
   }
 
   const handleDelete = async () => {
-    if (!savedProposal) return
+    if (!savedProposal || !userId) return
+    const requestUserId = userId
     setDeleting(true)
     setErrorMessage(null)
     try {
       await deleteProposal(savedProposal.id)
-      clearBuilderAutosave(savedProposal.id)
-      removeProposalFromCache(savedProposal.id)
+      if (currentUserIdRef.current !== requestUserId) return
+      clearBuilderAutosave(requestUserId, savedProposal.id)
+      removeProposalFromCache(requestUserId, savedProposal.id)
       navigate('/dashboard', { replace: true })
     } catch (error: unknown) {
+      if (currentUserIdRef.current !== requestUserId) return
       setErrorMessage(
         error instanceof Error
           ? error.message
           : 'Could not delete proposal. Please try again.',
       )
     } finally {
-      setDeleting(false)
-      setConfirmDelete(false)
+      if (currentUserIdRef.current === requestUserId) {
+        setDeleting(false)
+        setConfirmDelete(false)
+      }
     }
   }
 
@@ -1451,7 +1557,9 @@ export function ProposalBuilderPage() {
           onClose={() => setSendModalOpen(false)}
           onSent={(updated) => {
             setSavedProposal(updated)
-            syncProposalIntoCache(updated)
+            if (userId) {
+              syncProposalIntoCache(userId, updated)
+            }
           }}
         />
       ) : null}

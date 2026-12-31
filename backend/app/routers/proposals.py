@@ -331,18 +331,29 @@ async def update_proposal(
         faq_items: list[FAQItem] = payload.faq_items or []
         update_data["faq_items"] = [item.model_dump(mode="json") for item in faq_items]
 
-    updated_res = await asyncio.to_thread(
-        lambda: supabase.table("proposals")
-        .update(update_data)
-        .eq("id", str(proposal_id))
-        .eq("owner_id", owner_id)
-        .execute()
-    )
-    updated_proposal = (
-        updated_res.data[0]
-        if updated_res.data
-        else {**existing_proposal, **update_data}
-    )
+    try:
+        updated_res = await asyncio.to_thread(
+            lambda: supabase.table("proposals")
+            .update(update_data)
+            .eq("id", str(proposal_id))
+            .eq("owner_id", owner_id)
+            .neq("status", "accepted")
+            .execute()
+        )
+    except Exception as exc:
+        if "PROPOSAL_LOCKED_ACCEPTED" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="PROPOSAL_LOCKED_ACCEPTED",
+            ) from exc
+        raise
+
+    if not updated_res.data:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PROPOSAL_LOCKED_ACCEPTED",
+        )
+    updated_proposal = updated_res.data[0]
 
     def _upsert_tier(tier: TierInput) -> dict[str, Any]:
         computed = computed_by_key[tier.tier_key]
@@ -378,11 +389,19 @@ async def update_proposal(
             return tier_res.data[0]
         return tier_insert
 
-    updated_tier_rows = list(
-        await asyncio.gather(
-            *(asyncio.to_thread(_upsert_tier, tier) for tier in merged_tiers)
+    try:
+        updated_tier_rows = list(
+            await asyncio.gather(
+                *(asyncio.to_thread(_upsert_tier, tier) for tier in merged_tiers)
+            )
         )
-    )
+    except Exception as exc:
+        if "PROPOSAL_LOCKED_ACCEPTED" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="PROPOSAL_LOCKED_ACCEPTED",
+            ) from exc
+        raise
 
     return ProposalResponse.from_records(updated_proposal, updated_tier_rows)
 

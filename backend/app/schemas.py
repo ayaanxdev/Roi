@@ -92,8 +92,17 @@ def _validate_three_tiers(value: list["TierInput"]) -> list["TierInput"]:
 
 
 class FAQItem(BaseModel):
+    """Write-time FAQ item model with strict validation limits."""
+
     question: str = Field(min_length=1, max_length=200)
     answer: str = Field(min_length=1, max_length=1500)
+
+
+class FAQItemResponse(BaseModel):
+    """Read-time FAQ item model without write-time length caps."""
+
+    question: str
+    answer: str
 
 
 class TierInput(BaseModel):
@@ -240,7 +249,7 @@ class ProposalResponse(BaseModel):
     above_ceiling: bool
     discovery_fee: Decimal
     monthly_retainer: Decimal
-    faq_items: list[FAQItem]
+    faq_items: list[FAQItemResponse]
     view_count: int
     last_viewed_at: datetime | None = None
     accepted_tier_id: UUID | None = None
@@ -326,7 +335,7 @@ class ProposalResponse(BaseModel):
             discovery_fee=discovery_fee,
             monthly_retainer=monthly_retainer,
             faq_items=[
-                FAQItem.model_validate(item)
+                FAQItemResponse.model_validate(item)
                 for item in (proposal.get("faq_items") or [])
             ],
             view_count=int(proposal.get("view_count", 0)),
@@ -395,7 +404,7 @@ class PublicProposalResponse(BaseModel):
     roi_outputs: PublicROIOutputs
     discovery_fee: Decimal
     monthly_retainer: Decimal
-    faq_items: list[FAQItem]
+    faq_items: list[FAQItemResponse]
     tiers: list[PublicTierResponse]
     accepted_tier_id: UUID | None = None
     accepted_at: datetime | None = None
@@ -487,7 +496,7 @@ class PublicProposalResponse(BaseModel):
             discovery_fee=Decimal(str(proposal.get("discovery_fee", "0"))),
             monthly_retainer=Decimal(str(proposal.get("monthly_retainer", "0"))),
             faq_items=[
-                FAQItem.model_validate(item)
+                FAQItemResponse.model_validate(item)
                 for item in (proposal.get("faq_items") or [])
             ],
             tiers=public_tiers,

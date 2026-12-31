@@ -1,5 +1,5 @@
 import { ArrowRight, Check, Copy, Eye, Plus } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { AppHeader } from '../components/AppHeader.tsx'
 import { AuthGateModal } from '../components/AuthGateModal.tsx'
@@ -9,10 +9,7 @@ import { trackEvent } from '../lib/analytics.ts'
 import { ApiError, duplicateProposal, getBootstrap } from '../lib/api.ts'
 import { useAuth } from '../lib/auth.tsx'
 import { formatCurrency } from '../lib/currency.ts'
-import {
-  readBootstrapCache,
-  writeBootstrapCache,
-} from '../lib/storage.ts'
+import { readBootstrapCache, writeBootstrapCache } from '../lib/storage.ts'
 import type {
   BackendErrorCode,
   BootstrapResponse,
@@ -80,10 +77,12 @@ function formatCurrencyTotals(totals: Map<CurrencyCode, number>): string {
 export function DashboardPage() {
   const navigate = useNavigate()
   const { user, authReady } = useAuth()
-  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(() =>
-    readBootstrapCache(),
-  )
-  const [loading, setLoading] = useState<boolean>(() => !readBootstrapCache())
+  const userId = user?.id ?? null
+  const currentUserIdRef = useRef<string | null>(userId)
+  const requestSeqRef = useRef(0)
+
+  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null)
+  const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [isNetworkError, setIsNetworkError] = useState(false)
@@ -95,46 +94,85 @@ export function DashboardPage() {
   )
   const [toastMessage, setToastMessage] = useState<string | null>(null)
 
-  const loadBootstrap = useCallback(async (isSilent = false) => {
-    if (isSilent) {
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-    }
-    setErrorMessage(null)
-    setIsNetworkError(false)
+  useEffect(() => {
+    currentUserIdRef.current = userId
+  }, [userId])
 
-    try {
-      const fresh = await getBootstrap()
-      setBootstrap(fresh)
-      writeBootstrapCache(fresh)
-    } catch (error: unknown) {
-      if (error instanceof ApiError && error.status === 401) {
-        return
+  const loadBootstrap = useCallback(
+    async (requestUserId: string, isSilent = false) => {
+      const seq = (requestSeqRef.current += 1)
+      if (isSilent) {
+        setRefreshing(true)
+      } else {
+        setLoading(true)
       }
-      setIsNetworkError(error instanceof ApiError && error.isNetworkError)
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : 'Unable to load your proposals right now.',
-      )
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
+      setErrorMessage(null)
+      setIsNetworkError(false)
+
+      try {
+        const fresh = await getBootstrap()
+        if (
+          seq !== requestSeqRef.current ||
+          currentUserIdRef.current !== requestUserId ||
+          fresh.profile.id !== requestUserId
+        ) {
+          return
+        }
+        setBootstrap(fresh)
+        writeBootstrapCache(fresh)
+      } catch (error: unknown) {
+        if (
+          seq !== requestSeqRef.current ||
+          currentUserIdRef.current !== requestUserId
+        ) {
+          return
+        }
+        if (error instanceof ApiError && error.status === 401) {
+          return
+        }
+        setIsNetworkError(error instanceof ApiError && error.isNetworkError)
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : 'Unable to load your proposals right now.',
+        )
+      } finally {
+        if (
+          seq === requestSeqRef.current &&
+          currentUserIdRef.current === requestUserId
+        ) {
+          setLoading(false)
+          setRefreshing(false)
+        }
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
-    if (!authReady || !user) return
-    const cached = readBootstrapCache()
+    if (!authReady) return
+    if (!userId) {
+      requestSeqRef.current += 1
+      setBootstrap(null)
+      setLoading(false)
+      setRefreshing(false)
+      return
+    }
+
+    const cached = readBootstrapCache(userId)
     if (cached) {
       setBootstrap(cached)
       setLoading(false)
-      void loadBootstrap(true)
+      void loadBootstrap(userId, true)
     } else {
-      void loadBootstrap(false)
+      setBootstrap(null)
+      void loadBootstrap(userId, false)
     }
-  }, [authReady, user, loadBootstrap])
+
+    return () => {
+      requestSeqRef.current += 1
+    }
+  }, [authReady, userId, loadBootstrap])
 
   const proposals = useMemo(() => bootstrap?.proposals ?? [], [bootstrap])
 
@@ -193,7 +231,10 @@ export function DashboardPage() {
     }
     setCopiedId(proposal.id)
     setToastMessage('Proposal link copied.')
-    window.setTimeout(() => setCopiedId((prev) => (prev === proposal.id ? null : prev)), 2000)
+    window.setTimeout(
+      () => setCopiedId((prev) => (prev === proposal.id ? null : prev)),
+      2000,
+    )
   }
 
   const handleDuplicate = async (
@@ -201,14 +242,22 @@ export function DashboardPage() {
     proposal: ProposalRecord,
   ) => {
     event.stopPropagation()
+    if (!userId) return
+    const requestUserId = userId
     setDuplicatingId(proposal.id)
     setUpgradePrompt(null)
     setErrorMessage(null)
     try {
       const cloned = await duplicateProposal(proposal.id)
+      if (
+        currentUserIdRef.current !== requestUserId ||
+        cloned.owner_id !== requestUserId
+      ) {
+        return
+      }
       trackEvent('proposal_duplicated', { proposal_id: cloned.id })
       setBootstrap((prev) => {
-        if (!prev) return prev
+        if (!prev || prev.profile.id !== requestUserId) return prev
         const next: BootstrapResponse = {
           ...prev,
           proposals: [cloned, ...prev.proposals],
@@ -218,6 +267,7 @@ export function DashboardPage() {
       })
       setToastMessage(`Duplicated as "${cloned.client_name}".`)
     } catch (error: unknown) {
+      if (currentUserIdRef.current !== requestUserId) return
       if (error instanceof ApiError && error.code === 'PRO_LIMIT_REACHED') {
         setUpgradePrompt('PRO_LIMIT_REACHED')
       } else {
@@ -228,7 +278,9 @@ export function DashboardPage() {
         )
       }
     } finally {
-      setDuplicatingId(null)
+      if (currentUserIdRef.current === requestUserId) {
+        setDuplicatingId(null)
+      }
     }
   }
 
@@ -311,11 +363,11 @@ export function DashboardPage() {
             className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[var(--status-risk-bg)] px-5 py-4 text-body font-medium text-[var(--status-risk-ink)]"
           >
             <span>{errorMessage}</span>
-            {isNetworkError ? (
+            {isNetworkError && userId ? (
               <button
                 type="button"
                 onClick={() => {
-                  void loadBootstrap(false)
+                  void loadBootstrap(userId, false)
                 }}
                 className="cursor-pointer rounded-md border border-[var(--status-risk-ink)] px-3 py-1.5 text-meta font-semibold"
               >

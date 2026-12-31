@@ -74,6 +74,10 @@ class _FakeQuery:
         self._filters.append(("eq", column, value))
         return self
 
+    def neq(self, column: str, value: Any) -> "_FakeQuery":
+        self._filters.append(("neq", column, value))
+        return self
+
     def is_(self, column: str, value: Any) -> "_FakeQuery":
         self._filters.append(("is", column, value))
         return self
@@ -94,6 +98,8 @@ class _FakeQuery:
     def _matches(self, row: dict[str, Any]) -> bool:
         for op, col, val in self._filters:
             if op == "eq" and str(row.get(col)) != str(val):
+                return False
+            if op == "neq" and str(row.get(col)) == str(val):
                 return False
             if op == "is":
                 if str(val).lower() == "null" and row.get(col) is not None:
@@ -900,3 +906,91 @@ def test_security_headers_and_strict_validation(api_env: dict[str, Any]) -> None
         ).status_code
         == 422
     )
+
+
+def test_legacy_long_faq_reads_cleanly_while_writes_enforced(
+    api_env: dict[str, Any],
+) -> None:
+    client: TestClient = api_env["client"]
+    db: FakeSupabaseClient = api_env["db"]
+
+    # New write with 1,600-char FAQ answer is rejected with 422
+    long_answer = "x" * 1600
+    bad_payload = _sample_proposal_payload()
+    bad_payload["faq_items"] = [{"question": "Long?", "answer": long_answer}]
+    bad_resp = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=bad_payload,
+    )
+    assert bad_resp.status_code == 422
+
+    # Create valid proposal, then simulate legacy DB row with 1,600-char FAQ answer
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    assert created.status_code == 201
+    prop_id = created.json()["id"]
+    slug = created.json()["slug"]
+
+    for row in db.store["proposals"]:
+        if row["id"] == prop_id:
+            row["faq_items"] = [{"question": "Legacy?", "answer": long_answer}]
+
+    owner_resp = client.get(f"/api/proposals/{prop_id}", headers=api_env["headers_a"])
+    assert owner_resp.status_code == 200
+    assert len(owner_resp.json()["faq_items"][0]["answer"]) == 1600
+
+    pub_resp = client.get(f"/api/public/proposals/{slug}")
+    assert pub_resp.status_code == 200
+    assert len(pub_resp.json()["faq_items"][0]["answer"]) == 1600
+
+
+def test_patch_returns_409_when_db_trigger_raises_locked_accepted(
+    api_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: TestClient = api_env["client"]
+    db: FakeSupabaseClient = api_env["db"]
+
+    created = client.post(
+        "/api/proposals",
+        headers=api_env["headers_a"],
+        json=_sample_proposal_payload(),
+    )
+    assert created.status_code == 201
+    prop_id = created.json()["id"]
+    original_table = db.table
+
+    def _race_table(name: str) -> Any:
+        q = original_table(name)
+        if name == "proposals":
+            orig_execute = q.execute
+
+            def _locked_execute() -> Any:
+                if q._action == "update":
+                    raise RuntimeError("PROPOSAL_LOCKED_ACCEPTED")
+                return orig_execute()
+
+            q.execute = _locked_execute  # type: ignore[method-assign]
+        return q
+
+    monkeypatch.setattr(db, "table", _race_table)
+
+    patch_resp = client.patch(
+        f"/api/proposals/{prop_id}",
+        headers=api_env["headers_a"],
+        json={"client_name": "Raced Edit"},
+    )
+    assert patch_resp.status_code == 409
+    assert patch_resp.json()["detail"] == "PROPOSAL_LOCKED_ACCEPTED"
+
+    # Confirm tiers were untouched
+    tier_names = {
+        t["name"]
+        for t in db.store["proposal_tiers"]
+        if str(t["proposal_id"]) == prop_id
+    }
+    assert tier_names == {"Starter", "Growth", "Scale"}
