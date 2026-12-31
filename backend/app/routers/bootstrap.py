@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api", tags=["bootstrap"])
 
 
 def ensure_profile(supabase: Any, user: dict[str, Any]) -> dict[str, Any]:
-    """Fetch the owner's profile row, auto-creating a default row on first login."""
+    """Fetch the owner's profile row, race-safely provisioning a default row on first login."""
     user_id = str(user["id"])
     email = str(user.get("email") or "")
 
@@ -34,11 +34,25 @@ def ensure_profile(supabase: Any, user: dict[str, Any]) -> dict[str, Any]:
         "agency_name": None,
         "default_hourly_rate": "150.00",
         "default_currency": "USD",
+        "default_booking_url": None,
         "is_pro": False,
     }
-    created = supabase.table("profiles").insert(default_profile).execute()
-    if created.data:
-        return created.data[0]
+
+    supabase.table("profiles").upsert(
+        default_profile,
+        on_conflict="id",
+        ignore_duplicates=True,
+    ).execute()
+
+    fetched = (
+        supabase.table("profiles")
+        .select("*")
+        .eq("id", user_id)
+        .limit(1)
+        .execute()
+    )
+    if fetched.data:
+        return fetched.data[0]
     return default_profile
 
 

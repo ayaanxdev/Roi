@@ -1,4 +1,4 @@
-"""Authenticated CRUD and send routes for proposals."""
+"""Authenticated CRUD, duplicate, and send routes for proposals."""
 
 import asyncio
 import secrets
@@ -23,11 +23,12 @@ from app.schemas import (
     TierInput,
 )
 from app.services.analytics import track_proposal_sent
-from app.services.email import send_proposal_email
+from app.services.email import EmailDeliveryError, send_proposal_email
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
 
 FREE_PROPOSAL_LIMIT = 3
+MAX_CLIENT_NAME_LENGTH = 120
 
 
 def _count_owner_proposals(supabase: Any, owner_id: str) -> int:
@@ -69,12 +70,30 @@ def _get_proposal_tiers(supabase: Any, proposal_id: str) -> list[dict[str, Any]]
     return list(response.data or [])
 
 
+def _delete_proposal_row(supabase: Any, proposal_id: str, owner_id: str) -> None:
+    supabase.table("proposals").delete().eq("id", proposal_id).eq(
+        "owner_id", owner_id
+    ).execute()
+
+
+def _copy_client_name(original_name: str) -> str:
+    suffix = " (Copy)"
+    trimmed = original_name.strip()
+    max_base = MAX_CLIENT_NAME_LENGTH - len(suffix)
+    if len(trimmed) > max_base:
+        trimmed = trimmed[:max_base].rstrip()
+    return f"{trimmed}{suffix}"
+
+
 @router.post("", response_model=ProposalResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit("30/minute")
 async def create_proposal(
+    request: Request,
     payload: ProposalCreate,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> ProposalResponse:
     """Create a new proposal with authoritative server-side ROI and tier math."""
+    del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 
@@ -117,6 +136,7 @@ async def create_proposal(
         "vertical_preset": payload.vertical_preset,
         "currency": payload.currency,
         "booking_url": payload.booking_url,
+        "valid_until": payload.valid_until.isoformat() if payload.valid_until else None,
         "hide_branding": payload.hide_branding,
         "status": "draft",
         "scenario_mode": payload.scenario_mode,
@@ -152,11 +172,15 @@ async def create_proposal(
             }
         )
 
-    inserted_tiers_res = await asyncio.to_thread(
-        lambda: supabase.table("proposal_tiers").insert(tier_inserts).execute()
-    )
-    tier_rows = list(inserted_tiers_res.data or [])
+    try:
+        inserted_tiers_res = await asyncio.to_thread(
+            lambda: supabase.table("proposal_tiers").insert(tier_inserts).execute()
+        )
+    except Exception:
+        await asyncio.to_thread(_delete_proposal_row, supabase, proposal_id, owner_id)
+        raise
 
+    tier_rows = list(inserted_tiers_res.data or [])
     return ProposalResponse.from_records(proposal_row, tier_rows)
 
 
@@ -185,12 +209,15 @@ async def get_proposal(
 
 
 @router.patch("/{proposal_id}", response_model=ProposalResponse)
+@limiter.limit("30/minute")
 async def update_proposal(
+    request: Request,
     proposal_id: UUID,
     payload: ProposalUpdate,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> ProposalResponse:
     """Update a proposal strictly scoped to owner, recomputing all pricing math."""
+    del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 
@@ -201,6 +228,12 @@ async def update_proposal(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Proposal not found.",
+        )
+
+    if existing_proposal.get("status") == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PROPOSAL_LOCKED_ACCEPTED",
         )
 
     fields_set = payload.model_fields_set
@@ -289,6 +322,11 @@ async def update_proposal(
         if field_name in fields_set:
             update_data[field_name] = getattr(payload, field_name)
 
+    if "valid_until" in fields_set:
+        update_data["valid_until"] = (
+            payload.valid_until.isoformat() if payload.valid_until else None
+        )
+
     if "faq_items" in fields_set:
         faq_items: list[FAQItem] = payload.faq_items or []
         update_data["faq_items"] = [item.model_dump(mode="json") for item in faq_items]
@@ -306,8 +344,7 @@ async def update_proposal(
         else {**existing_proposal, **update_data}
     )
 
-    updated_tier_rows: list[dict[str, Any]] = []
-    for tier in merged_tiers:
+    def _upsert_tier(tier: TierInput) -> dict[str, Any]:
         computed = computed_by_key[tier.tier_key]
         tier_payload = {
             "name": tier.name,
@@ -322,40 +359,43 @@ async def update_proposal(
         }
         existing_tier = existing_tiers_by_key.get(tier.tier_key)
         if existing_tier is not None:
-            tier_res = await asyncio.to_thread(
-                lambda tid=str(existing_tier["id"]), tp=tier_payload: supabase.table(
-                    "proposal_tiers"
-                )
-                .update(tp)
-                .eq("id", tid)
+            tier_res = (
+                supabase.table("proposal_tiers")
+                .update(tier_payload)
+                .eq("id", str(existing_tier["id"]))
                 .eq("proposal_id", str(proposal_id))
                 .execute()
             )
-            updated_tier_rows.append(
-                tier_res.data[0] if tier_res.data else {**existing_tier, **tier_payload}
-            )
-        else:
-            tier_insert = {
-                **tier_payload,
-                "proposal_id": str(proposal_id),
-                "tier_key": tier.tier_key,
-            }
-            tier_res = await asyncio.to_thread(
-                lambda ti=tier_insert: supabase.table("proposal_tiers")
-                .insert(ti)
-                .execute()
-            )
-            updated_tier_rows.extend(tier_res.data or [])
+            return tier_res.data[0] if tier_res.data else {**existing_tier, **tier_payload}
+
+        tier_insert = {
+            **tier_payload,
+            "proposal_id": str(proposal_id),
+            "tier_key": tier.tier_key,
+        }
+        tier_res = supabase.table("proposal_tiers").insert(tier_insert).execute()
+        if tier_res.data:
+            return tier_res.data[0]
+        return tier_insert
+
+    updated_tier_rows = list(
+        await asyncio.gather(
+            *(asyncio.to_thread(_upsert_tier, tier) for tier in merged_tiers)
+        )
+    )
 
     return ProposalResponse.from_records(updated_proposal, updated_tier_rows)
 
 
 @router.delete("/{proposal_id}", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("30/minute")
 async def delete_proposal(
+    request: Request,
     proposal_id: UUID,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> Response:
     """Delete a proposal strictly scoped to the authenticated owner."""
+    del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 
@@ -375,6 +415,110 @@ async def delete_proposal(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.post(
+    "/{proposal_id}/duplicate",
+    response_model=ProposalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+@limiter.limit("30/minute")
+async def duplicate_proposal(
+    request: Request,
+    proposal_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> ProposalResponse:
+    """Clone an owned proposal and its 3 tiers into a fresh draft."""
+    del request
+    supabase = get_supabase_client()
+    owner_id = str(current_user["id"])
+
+    original = await asyncio.to_thread(
+        _get_owned_proposal, supabase, proposal_id, owner_id
+    )
+    if original is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Proposal not found.",
+        )
+
+    profile = await asyncio.to_thread(ensure_profile, supabase, current_user)
+    is_pro = bool(profile.get("is_pro", False))
+
+    if not is_pro:
+        existing_count = await asyncio.to_thread(
+            _count_owner_proposals, supabase, owner_id
+        )
+        if existing_count >= FREE_PROPOSAL_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="PRO_LIMIT_REACHED",
+            )
+
+    original_tiers = await asyncio.to_thread(
+        _get_proposal_tiers, supabase, str(original["id"])
+    )
+
+    clone_insert = {
+        "owner_id": owner_id,
+        "slug": secrets.token_urlsafe(8),
+        "client_name": _copy_client_name(str(original["client_name"])),
+        "client_email": original.get("client_email"),
+        "vertical_preset": original.get("vertical_preset"),
+        "currency": original["currency"],
+        "booking_url": original.get("booking_url"),
+        "valid_until": original.get("valid_until"),
+        "hide_branding": bool(original.get("hide_branding", False)) if is_pro else False,
+        "status": "draft",
+        "scenario_mode": original["scenario_mode"],
+        "roi_inputs": original["roi_inputs"],
+        "roi_outputs": original["roi_outputs"],
+        "discovery_fee": str(original.get("discovery_fee", "0")),
+        "monthly_retainer": str(original.get("monthly_retainer", "0")),
+        "faq_items": list(original.get("faq_items") or []),
+        "view_count": 0,
+        "last_viewed_at": None,
+        "accepted_tier_id": None,
+        "accepted_at": None,
+    }
+
+    inserted_res = await asyncio.to_thread(
+        lambda: supabase.table("proposals").insert(clone_insert).execute()
+    )
+    cloned_proposal = inserted_res.data[0]
+    cloned_id = str(cloned_proposal["id"])
+
+    tier_inserts = [
+        {
+            "proposal_id": cloned_id,
+            "tier_key": row["tier_key"],
+            "name": row["name"],
+            "build_fee": str(row["build_fee"]),
+            "is_recommended": bool(row.get("is_recommended", False)),
+            "deliverables": list(row.get("deliverables") or []),
+            "scope_boundaries": str(row.get("scope_boundaries") or ""),
+            "revision_cap": int(row.get("revision_cap", 2)),
+            "year_1_total": str(row["year_1_total"]),
+            "roi_multiple": str(row["roi_multiple"]),
+            "sort_order": int(row.get("sort_order", TIER_SORT_ORDER[row["tier_key"]])),
+        }
+        for row in sorted(
+            original_tiers,
+            key=lambda r: int(r.get("sort_order", TIER_SORT_ORDER[r["tier_key"]])),
+        )
+    ]
+
+    try:
+        cloned_tiers_res = await asyncio.to_thread(
+            lambda: supabase.table("proposal_tiers").insert(tier_inserts).execute()
+        )
+    except Exception:
+        await asyncio.to_thread(_delete_proposal_row, supabase, cloned_id, owner_id)
+        raise
+
+    return ProposalResponse.from_records(
+        cloned_proposal, list(cloned_tiers_res.data or [])
+    )
+
+
 @router.post("/{proposal_id}/send", response_model=ProposalResponse)
 @limiter.limit("10/minute")
 async def send_proposal(
@@ -382,7 +526,7 @@ async def send_proposal(
     proposal_id: UUID,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> ProposalResponse:
-    """Email the public proposal link via Resend and mark the proposal as sent."""
+    """Email the public proposal link via Resend and transition draft -> sent."""
     del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
@@ -396,6 +540,12 @@ async def send_proposal(
             detail="Proposal not found.",
         )
 
+    if proposal_row.get("status") == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PROPOSAL_ALREADY_ACCEPTED",
+        )
+
     client_email = str(proposal_row.get("client_email") or "").strip()
     if not client_email:
         raise HTTPException(
@@ -404,35 +554,46 @@ async def send_proposal(
         )
 
     profile = await asyncio.to_thread(ensure_profile, supabase, current_user)
+    owner_email = str(profile.get("email") or current_user.get("email") or "").strip()
     agency_name = (
         str(profile.get("agency_name") or "").strip()
-        or str(profile.get("email") or "").strip()
+        or owner_email
         or "Your Agency"
     )
 
     settings = get_settings()
     proposal_url = f"{settings.app_base_url.rstrip('/')}/p/{proposal_row['slug']}"
 
-    await asyncio.to_thread(
-        send_proposal_email,
-        client_email,
-        proposal_row["client_name"],
-        agency_name,
-        proposal_url,
-    )
+    try:
+        await asyncio.to_thread(
+            send_proposal_email,
+            client_email,
+            proposal_row["client_name"],
+            agency_name,
+            proposal_url,
+            owner_email or None,
+        )
+    except EmailDeliveryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="EMAIL_DELIVERY_FAILED",
+        ) from exc
 
-    updated_res = await asyncio.to_thread(
-        lambda: supabase.table("proposals")
-        .update({"status": "sent"})
-        .eq("id", str(proposal_id))
-        .eq("owner_id", owner_id)
-        .execute()
-    )
-    updated_proposal = (
-        updated_res.data[0]
-        if updated_res.data
-        else {**proposal_row, "status": "sent"}
-    )
+    updated_proposal = proposal_row
+    if proposal_row.get("status") == "draft":
+        updated_res = await asyncio.to_thread(
+            lambda: supabase.table("proposals")
+            .update({"status": "sent"})
+            .eq("id", str(proposal_id))
+            .eq("owner_id", owner_id)
+            .eq("status", "draft")
+            .execute()
+        )
+        updated_proposal = (
+            updated_res.data[0]
+            if updated_res.data
+            else {**proposal_row, "status": "sent"}
+        )
 
     await asyncio.to_thread(
         track_proposal_sent,

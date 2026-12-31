@@ -1,6 +1,7 @@
 import type { RefObject } from 'react'
 import { getCurrencySymbol } from '../lib/currency.ts'
 import type { CurrencyCode, RoiInputs } from '../types/proposal.ts'
+import { NumberField } from './NumberField.tsx'
 
 export type EditableRoiField =
   | 'staffCount'
@@ -16,75 +17,6 @@ interface RoiInputPanelProps {
   fieldRefs: Record<EditableRoiField, RefObject<HTMLInputElement | null>>
 }
 
-interface NumberFieldProps {
-  id: string
-  label: string
-  value: number
-  step?: string
-  prefix?: string
-  suffix?: string
-  inputRef: RefObject<HTMLInputElement | null>
-  onValueChange: (value: number) => void
-}
-
-function NumberField({
-  id,
-  label,
-  value,
-  step = '1',
-  prefix,
-  suffix,
-  inputRef,
-  onValueChange,
-}: NumberFieldProps) {
-  return (
-    <div className="flex flex-col gap-2">
-      <label
-        htmlFor={id}
-        className="text-body font-medium text-[var(--ink-primary)]"
-      >
-        {label}
-      </label>
-      <div className="relative flex items-center">
-        {prefix ? (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute left-4 text-body font-medium text-[var(--ink-muted)] tabular-nums"
-          >
-            {prefix}
-          </span>
-        ) : null}
-        <input
-          ref={inputRef}
-          id={id}
-          type="number"
-          inputMode="decimal"
-          min={0}
-          step={step}
-          value={Number.isFinite(value) ? value : 0}
-          onChange={(event) => {
-            const parsed = Number.parseFloat(event.target.value)
-            onValueChange(Number.isFinite(parsed) && parsed >= 0 ? parsed : 0)
-          }}
-          className={[
-            'min-h-[48px] w-full rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] py-3 text-body font-medium text-[var(--ink-primary)] tabular-nums transition-colors hover:border-[var(--ink-primary)]',
-            prefix ? 'pl-10' : 'pl-4',
-            suffix ? 'pr-16' : 'pr-4',
-          ].join(' ')}
-        />
-        {suffix ? (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute right-4 text-body text-[var(--ink-muted)]"
-          >
-            {suffix}
-          </span>
-        ) : null}
-      </div>
-    </div>
-  )
-}
-
 export function RoiInputPanel({
   inputs,
   currency,
@@ -95,7 +27,7 @@ export function RoiInputPanel({
 
   return (
     <div className="flex flex-col gap-6 rounded-xl bg-[var(--surface-1)] p-6 sm:p-8">
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2">
         <h2 className="text-heading font-semibold">Manual workflow cost</h2>
         <p className="text-body text-[var(--ink-secondary)]">
           Estimate the team time spent on repetitive admin every week.
@@ -133,7 +65,7 @@ export function RoiInputPanel({
         onValueChange={(value) => onChange('hourlyRate', value)}
       />
 
-      <div className="flex flex-col gap-3 pt-2">
+      <div className="flex flex-col gap-2 pt-2">
         <h2 className="text-heading font-semibold">Revenue slipping through</h2>
         <p className="text-body text-[var(--ink-secondary)]">
           Count inquiries, recalls, or quotes lost to slow follow-up.

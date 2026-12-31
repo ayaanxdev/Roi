@@ -17,6 +17,12 @@ interface TierComparisonGridProps {
   onSelectTier: (tierId: string) => void
 }
 
+function formatPayback(months: number | null): string {
+  if (months === null) return '—'
+  if (months <= 0) return 'Immediate payback'
+  return `Pays back in ~${months.toFixed(1)} mo`
+}
+
 export function TierComparisonGrid({
   tiers,
   computedTiers,
@@ -41,6 +47,8 @@ export function TierComparisonGrid({
         )
         const year1Total = computed?.year1Total ?? tier.year_1_total
         const roiMultiple = computed?.roiMultiple ?? tier.roi_multiple
+        const paybackMonths =
+          computed !== undefined ? computed.paybackMonths : tier.payback_months
         const monthlyAnchor = year1Total / 12
         const dailyAnchor = year1Total / 365
         const isSelected = tier.id === selectedTierId
@@ -54,13 +62,21 @@ export function TierComparisonGrid({
               if (!isLocked) onSelectTier(tier.id)
             }}
             className={[
-              'flex min-w-0 flex-col rounded-xl border-2 p-6 text-left transition-colors sm:p-7',
+              'print-card relative flex min-w-0 flex-col overflow-hidden rounded-xl border-2 p-6 text-left transition-colors sm:p-7',
               isLocked ? 'cursor-default' : 'cursor-pointer',
               isHighlighted
                 ? 'border-[var(--color-accent-500)] bg-[var(--surface-1)]'
                 : 'border-transparent bg-[var(--surface-1)] hover:border-[var(--border-subtle)]',
             ].join(' ')}
           >
+            {/* 4px flat brand accent bar for the recommended tier (Von Restorff effect) */}
+            {tier.is_recommended ? (
+              <div
+                aria-hidden="true"
+                className="absolute inset-x-0 top-0 h-1 bg-[var(--color-accent-500)]"
+              />
+            ) : null}
+
             {/* Header & Selection Control */}
             <div className="flex items-start justify-between gap-3">
               <div className="flex flex-col gap-1">
@@ -68,15 +84,15 @@ export function TierComparisonGrid({
                   {tier.name}
                 </h3>
                 {isAccepted ? (
-                  <span className="text-body font-semibold text-[var(--status-ok-ink)]">
+                  <span className="text-meta font-semibold text-[var(--status-ok-ink)]">
                     Accepted option
                   </span>
                 ) : tier.is_recommended ? (
-                  <span className="text-body font-semibold text-[var(--color-accent-600)]">
+                  <span className="text-meta font-semibold text-[var(--color-accent-600)]">
                     Recommended option
                   </span>
                 ) : (
-                  <span className="text-body text-[var(--ink-muted)]">
+                  <span className="text-meta text-[var(--ink-muted)]">
                     {tier.tier_key === 'small'
                       ? 'Focused starter scope'
                       : 'Expanded multi-team scope'}
@@ -116,12 +132,12 @@ export function TierComparisonGrid({
                 <span className="text-heading font-bold text-[var(--ink-primary)] tabular-nums">
                   {formatCurrency(year1Total, currency)}
                 </span>
-                <span className="text-body text-[var(--ink-muted)]">
+                <span className="text-meta text-[var(--ink-muted)]">
                   Year-1 total
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-body text-[var(--ink-secondary)]">
+              <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-meta text-[var(--ink-secondary)]">
                 <span className="inline-flex items-baseline gap-1 tabular-nums">
                   <strong className="font-semibold text-[var(--ink-primary)]">
                     {formatCurrency(monthlyAnchor, currency)}
@@ -136,9 +152,14 @@ export function TierComparisonGrid({
                 </span>
               </div>
 
-              <p className="mt-2 text-body font-semibold text-[var(--color-accent-600)] tabular-nums">
-                {roiMultiple.toFixed(1)}× estimated Year-1 ROI
-              </p>
+              <div className="mt-2 flex flex-col gap-0.5">
+                <p className="text-body font-semibold text-[var(--color-accent-600)] tabular-nums">
+                  {roiMultiple.toFixed(1)}× estimated Year-1 ROI
+                </p>
+                <p className="text-meta text-[var(--ink-secondary)] tabular-nums">
+                  {formatPayback(paybackMonths)}
+                </p>
+              </div>
             </div>
 
             {/* 3-Part Commercial Breakdown: Map It / Build It / Run It */}
@@ -168,7 +189,7 @@ export function TierComparisonGrid({
                     {formatCurrency(monthlyRetainer, currency)}/mo
                   </dd>
                 </div>
-                <p className="text-body text-[var(--ink-muted)]">
+                <p className="text-meta text-[var(--ink-muted)]">
                   Client owns all accounts and pays AI/API usage directly.
                 </p>
               </div>
@@ -199,14 +220,14 @@ export function TierComparisonGrid({
                   <p className="font-semibold text-[var(--ink-primary)]">
                     Scope boundaries
                   </p>
-                  <p className="text-[var(--ink-secondary)]">
+                  <p className="text-meta text-[var(--ink-secondary)]">
                     {tier.scope_boundaries}
                   </p>
                 </div>
               ) : null}
 
               <div className="flex items-baseline justify-between gap-2 border-t border-[var(--border-row)] pt-3">
-                <span className="text-[var(--ink-secondary)]">
+                <span className="text-meta text-[var(--ink-secondary)]">
                   Revision rounds included
                 </span>
                 <span className="font-semibold text-[var(--ink-primary)] tabular-nums">

@@ -6,18 +6,22 @@ import {
   Send,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { AppHeader } from '../components/AppHeader.tsx'
 import { AuthGateModal } from '../components/AuthGateModal.tsx'
 import { FloorCeilingGuardrail } from '../components/FloorCeilingGuardrail.tsx'
+import { NumberField } from '../components/NumberField.tsx'
 import { ScenarioToggle } from '../components/ScenarioToggle.tsx'
 import { SendProposalModal } from '../components/SendProposalModal.tsx'
+import { Toast } from '../components/Toast.tsx'
 import { UpgradePromptBanner } from '../components/UpgradePromptBanner.tsx'
+import { trackEvent } from '../lib/analytics.ts'
 import {
   ApiError,
   createProposal,
   deleteProposal,
+  duplicateProposal,
   getBootstrap,
   getProposal,
   updateProposal,
@@ -29,14 +33,21 @@ import {
   getCurrencySymbol,
 } from '../lib/currency.ts'
 import {
+  buildDefaultOffer,
+  buildVerticalTiers,
   createInitialDraft,
   proposalRecordToDraft,
 } from '../lib/defaults.ts'
 import { calculateProposalMath } from '../lib/math.ts'
+import { VERTICAL_PRESETS } from '../lib/presets.ts'
 import {
+  clearBuilderAutosave,
+  clearRoiDraft,
   readBootstrapCache,
+  readBuilderAutosave,
   readRoiDraft,
   writeBootstrapCache,
+  writeBuilderAutosave,
 } from '../lib/storage.ts'
 import type {
   BackendErrorCode,
@@ -56,11 +67,6 @@ const TIER_BADGE_LABEL: Record<TierKey, string> = {
   full: 'Full',
 }
 
-function parseNonNegativeInput(raw: string): number {
-  const parsed = Number.parseFloat(raw)
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
-}
-
 function toSavePayload(draft: ProposalDraft): ProposalSavePayload {
   const cleanFaq = draft.faqItems
     .map((item) => ({
@@ -75,6 +81,7 @@ function toSavePayload(draft: ProposalDraft): ProposalSavePayload {
     vertical_preset: draft.verticalPreset || null,
     currency: draft.currency,
     booking_url: draft.bookingUrl.trim() || null,
+    valid_until: draft.validUntil.trim() || null,
     hide_branding: draft.hideBranding,
     scenario_mode: draft.scenarioMode,
     roi_inputs: {
@@ -130,28 +137,50 @@ export function ProposalBuilderPage() {
   const navigate = useNavigate()
   const { user, authReady } = useAuth()
   const isNew = !id || id === 'new'
+  const autosaveKey = isNew ? 'new' : id
 
   const [profile, setProfile] = useState<ProfileRecord | null>(
     () => readBootstrapCache()?.profile ?? null,
   )
   const [savedProposal, setSavedProposal] = useState<ProposalRecord | null>(null)
   const [draft, setDraft] = useState<ProposalDraft>(() =>
-    createInitialDraft(readRoiDraft()),
+    createInitialDraft(readRoiDraft(), readBootstrapCache()?.profile ?? null),
+  )
+  const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
+    JSON.stringify(
+      createInitialDraft(readRoiDraft(), readBootstrapCache()?.profile ?? null),
+    ),
   )
   const [loading, setLoading] = useState<boolean>(!isNew)
+  const [loadRetryToken, setLoadRetryToken] = useState(0)
+  const [isNetworkError, setIsNetworkError] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [duplicating, setDuplicating] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [sendModalOpen, setSendModalOpen] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [saveMessage, setSaveMessage] = useState<string | null>(null)
-  const [upgradePrompt, setUpgradePrompt] = useState<
-    BackendErrorCode | null
-  >(null)
+  const [upgradePrompt, setUpgradePrompt] = useState<BackendErrorCode | null>(
+    null,
+  )
+  const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const [restoredFromAutosave, setRestoredFromAutosave] = useState(false)
+  const baseDraftRef = useRef<ProposalDraft | null>(null)
 
-  // Hydrate profile quietly for is_pro checks
+  const isLocked = savedProposal?.status === 'accepted'
+  const isDirty = useMemo(
+    () => !loading && !isLocked && JSON.stringify(draft) !== savedSnapshot,
+    [draft, savedSnapshot, loading, isLocked],
+  )
+
+  // Skip redundant getBootstrap() if cache already exists
   useEffect(() => {
     if (!authReady || !user) return
+    const cached = readBootstrapCache()
+    if (cached?.profile) {
+      setProfile(cached.profile)
+      return
+    }
     let active = true
     getBootstrap()
       .then((data) => {
@@ -160,40 +189,72 @@ export function ProposalBuilderPage() {
         writeBootstrapCache(data)
       })
       .catch(() => {
-        // Keep cached profile if available
+        // Keep defaults
       })
     return () => {
       active = false
     }
   }, [authReady, user])
 
-  // Load existing proposal or hydrate new draft from localStorage
+  // Load existing proposal or hydrate new draft (plus autosave restore check)
   useEffect(() => {
     if (!authReady || !user) return
 
     if (isNew) {
+      const base = createInitialDraft(
+        readRoiDraft(),
+        readBootstrapCache()?.profile ?? null,
+      )
+      baseDraftRef.current = base
+      const autosaved = readBuilderAutosave('new')
+      if (autosaved) {
+        setDraft(autosaved.draft)
+        setSavedSnapshot(JSON.stringify(base))
+        setRestoredFromAutosave(true)
+        setToastMessage('Restored your unsaved draft.')
+      } else {
+        setDraft(base)
+        setSavedSnapshot(JSON.stringify(base))
+        setRestoredFromAutosave(false)
+      }
       setSavedProposal(null)
-      setDraft(createInitialDraft(readRoiDraft()))
       setLoading(false)
       setErrorMessage(null)
-      setSaveMessage(null)
+      setIsNetworkError(false)
       return
     }
 
     let active = true
     setLoading(true)
     setErrorMessage(null)
-    setSaveMessage(null)
+    setIsNetworkError(false)
 
     getProposal(id)
       .then((record) => {
         if (!active) return
+        const base = proposalRecordToDraft(record)
+        baseDraftRef.current = base
         setSavedProposal(record)
-        setDraft(proposalRecordToDraft(record))
+        setSavedSnapshot(JSON.stringify(base))
+        if (record.status !== 'accepted') {
+          const autosaved = readBuilderAutosave(id)
+          if (
+            autosaved &&
+            JSON.stringify(autosaved.draft) !== JSON.stringify(base)
+          ) {
+            setDraft(autosaved.draft)
+            setRestoredFromAutosave(true)
+            setToastMessage('Restored unsaved local edits.')
+            return
+          }
+        }
+        setDraft(base)
+        setRestoredFromAutosave(false)
       })
       .catch((error: unknown) => {
         if (!active) return
         if (error instanceof ApiError && error.status === 401) return
+        setIsNetworkError(error instanceof ApiError && error.isNetworkError)
         setErrorMessage(
           error instanceof Error
             ? error.message
@@ -208,7 +269,26 @@ export function ProposalBuilderPage() {
     return () => {
       active = false
     }
-  }, [authReady, user, id, isNew])
+  }, [authReady, user, id, isNew, loadRetryToken])
+
+  // Debounced localStorage autosave when dirty
+  useEffect(() => {
+    if (!isDirty) return
+    const timer = window.setTimeout(() => {
+      writeBuilderAutosave(autosaveKey, draft)
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [draft, isDirty, autosaveKey])
+
+  // Warn before closing tab with unsaved changes
+  useEffect(() => {
+    if (!isDirty) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [isDirty])
 
   const liveMath = useMemo(
     () =>
@@ -266,9 +346,88 @@ export function ProposalBuilderPage() {
     setUpgradePrompt(null)
   }
 
-  const handleSave = async () => {
+  const handleAutoFitGuardrails = () => {
+    const fitted = buildDefaultOffer(
+      draft.roiInputs,
+      draft.scenarioMode,
+      draft.currency,
+      draft.verticalPreset,
+    )
+    setDraft((prev) => ({
+      ...prev,
+      discoveryFee: fitted.discoveryFee,
+      monthlyRetainer: fitted.monthlyRetainer,
+      tiers: prev.tiers.map((tier) => {
+        const match = fitted.tiers.find((item) => item.tierKey === tier.tierKey)
+        return match ? { ...tier, buildFee: match.buildFee } : tier
+      }),
+    }))
+    setToastMessage('Fees auto-fitted inside Floor and 5× Ceiling.')
+  }
+
+  const handleApplyVerticalDeliverables = () => {
+    const feeMap: Record<TierKey, number> = {
+      small: draft.tiers.find((t) => t.tierKey === 'small')?.buildFee ?? 0,
+      core: draft.tiers.find((t) => t.tierKey === 'core')?.buildFee ?? 0,
+      full: draft.tiers.find((t) => t.tierKey === 'full')?.buildFee ?? 0,
+    }
+    const templated = buildVerticalTiers(draft.verticalPreset, feeMap)
+    setDraft((prev) => ({
+      ...prev,
+      tiers: prev.tiers.map((tier) => {
+        const match = templated.find((item) => item.tierKey === tier.tierKey)
+        return match
+          ? {
+              ...tier,
+              name: match.name,
+              deliverables: match.deliverables,
+              scopeBoundaries: match.scopeBoundaries,
+              revisionCap: match.revisionCap,
+            }
+          : tier
+      }),
+    }))
+    setToastMessage('Applied industry deliverables & scope boundaries.')
+  }
+
+  const handleDiscardAutosave = () => {
+    clearBuilderAutosave(autosaveKey)
+    if (baseDraftRef.current) {
+      setDraft(baseDraftRef.current)
+    }
+    setRestoredFromAutosave(false)
+    setToastMessage(null)
+  }
+
+  const handleDuplicateRevision = async () => {
+    if (!savedProposal) return
+    setDuplicating(true)
     setErrorMessage(null)
-    setSaveMessage(null)
+    setUpgradePrompt(null)
+    try {
+      const cloned = await duplicateProposal(savedProposal.id)
+      trackEvent('proposal_duplicated', { proposal_id: cloned.id })
+      syncProposalIntoCache(cloned)
+      setToastMessage('Created editable draft revision.')
+      navigate(`/builder/${cloned.id}`)
+    } catch (error: unknown) {
+      if (error instanceof ApiError && error.code === 'PRO_LIMIT_REACHED') {
+        setUpgradePrompt('PRO_LIMIT_REACHED')
+      } else {
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : 'Could not duplicate proposal.',
+        )
+      }
+    } finally {
+      setDuplicating(false)
+    }
+  }
+
+  const handleSave = async () => {
+    if (isLocked) return
+    setErrorMessage(null)
     setUpgradePrompt(null)
 
     if (!draft.clientName.trim()) {
@@ -287,16 +446,27 @@ export function ProposalBuilderPage() {
       const payload = toSavePayload(draft)
       if (savedProposal) {
         const updated = await updateProposal(savedProposal.id, payload)
+        const nextDraft = proposalRecordToDraft(updated)
         setSavedProposal(updated)
-        setDraft(proposalRecordToDraft(updated))
+        setDraft(nextDraft)
+        setSavedSnapshot(JSON.stringify(nextDraft))
+        baseDraftRef.current = nextDraft
+        clearBuilderAutosave(autosaveKey)
+        setRestoredFromAutosave(false)
         syncProposalIntoCache(updated)
-        setSaveMessage('Proposal saved.')
+        setToastMessage('Proposal saved.')
       } else {
         const created = await createProposal(payload)
+        const nextDraft = proposalRecordToDraft(created)
+        clearRoiDraft()
+        clearBuilderAutosave('new')
         setSavedProposal(created)
-        setDraft(proposalRecordToDraft(created))
+        setDraft(nextDraft)
+        setSavedSnapshot(JSON.stringify(nextDraft))
+        baseDraftRef.current = nextDraft
+        setRestoredFromAutosave(false)
         syncProposalIntoCache(created)
-        setSaveMessage('Proposal created and saved.')
+        setToastMessage('Proposal created and saved.')
         navigate(`/builder/${created.id}`, { replace: true })
       }
     } catch (error: unknown) {
@@ -324,6 +494,7 @@ export function ProposalBuilderPage() {
     setErrorMessage(null)
     try {
       await deleteProposal(savedProposal.id)
+      clearBuilderAutosave(savedProposal.id)
       removeProposalFromCache(savedProposal.id)
       navigate('/dashboard', { replace: true })
     } catch (error: unknown) {
@@ -371,13 +542,13 @@ export function ProposalBuilderPage() {
     <div className="min-h-svh bg-[var(--surface-0)] text-[var(--ink-primary)]">
       <AppHeader />
 
-      <main className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-4 py-8 pb-20 sm:px-8 sm:py-10">
+      <main className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-4 py-8 pb-28 sm:px-8 sm:py-10">
         {/* Top Action Bar */}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="flex flex-col gap-2">
             <Link
               to="/dashboard"
-              className="inline-flex w-fit items-center gap-1.5 text-body font-medium text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)]"
+              className="inline-flex w-fit items-center gap-1.5 text-meta font-medium text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)]"
             >
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               <span>Back to dashboard</span>
@@ -393,7 +564,7 @@ export function ProposalBuilderPage() {
             {savedProposal ? (
               <>
                 <a
-                  href={`/p/${savedProposal.slug}`}
+                  href={`/p/${savedProposal.slug}?preview=1`}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex min-h-[48px] w-auto items-center justify-center gap-2 rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-5 py-3 text-body font-semibold text-[var(--ink-primary)] no-underline transition-colors hover:border-[var(--ink-primary)]"
@@ -401,14 +572,16 @@ export function ProposalBuilderPage() {
                   <span>Preview Client View</span>
                   <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
                 </a>
-                <button
-                  type="button"
-                  onClick={() => setSendModalOpen(true)}
-                  className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-5 py-3 text-body font-semibold text-[var(--ink-primary)] transition-colors hover:border-[var(--ink-primary)]"
-                >
-                  <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Share &amp; Send</span>
-                </button>
+                {!isLocked ? (
+                  <button
+                    type="button"
+                    onClick={() => setSendModalOpen(true)}
+                    className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-5 py-3 text-body font-semibold text-[var(--ink-primary)] transition-colors hover:border-[var(--ink-primary)]"
+                  >
+                    <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Share &amp; Send</span>
+                  </button>
+                ) : null}
               </>
             ) : null}
 
@@ -417,13 +590,45 @@ export function ProposalBuilderPage() {
               onClick={() => {
                 void handleSave()
               }}
-              disabled={saving || loading}
+              disabled={saving || loading || isLocked}
               className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center rounded-lg border-2 border-transparent bg-[var(--color-accent-500)] px-6 py-3 text-body font-semibold text-white transition-colors hover:bg-[var(--color-accent-600)] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saving ? 'Saving…' : 'Save Proposal'}
             </button>
           </div>
         </div>
+
+        {/* Locked Accepted Banner */}
+        {isLocked ? (
+          <div
+            role="status"
+            className="flex flex-col items-start justify-between gap-4 rounded-xl bg-[var(--status-ok-bg)] p-5 text-[var(--status-ok-ink)] sm:flex-row sm:items-center"
+          >
+            <div className="flex items-start gap-3">
+              <Lock className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+              <div className="flex flex-col gap-0.5">
+                <p className="text-body font-semibold">
+                  This proposal has been accepted and locked
+                </p>
+                <p className="text-meta">
+                  Editing is disabled to preserve agreed terms. Duplicate it to
+                  prepare a new revision.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={duplicating}
+              onClick={() => {
+                void handleDuplicateRevision()
+              }}
+              className="inline-flex min-h-[48px] w-auto shrink-0 cursor-pointer items-center justify-center rounded-lg border-2 border-transparent bg-[var(--color-accent-500)] px-5 py-3 text-body font-semibold text-white hover:bg-[var(--color-accent-600)] disabled:opacity-60"
+            >
+              {duplicating ? 'Duplicating…' : 'Duplicate to New Revision'}
+            </button>
+          </div>
+        ) : null}
 
         {upgradePrompt ? (
           <UpgradePromptBanner
@@ -433,21 +638,21 @@ export function ProposalBuilderPage() {
         ) : null}
 
         {errorMessage ? (
-          <p
+          <div
             role="alert"
-            className="rounded-lg bg-[var(--status-risk-bg)] px-5 py-4 text-body font-medium text-[var(--status-risk-ink)]"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[var(--status-risk-bg)] px-5 py-4 text-body font-medium text-[var(--status-risk-ink)]"
           >
-            {errorMessage}
-          </p>
-        ) : null}
-
-        {saveMessage ? (
-          <p
-            role="status"
-            className="rounded-lg bg-[var(--status-ok-bg)] px-5 py-4 text-body font-medium text-[var(--status-ok-ink)]"
-          >
-            {saveMessage}
-          </p>
+            <span>{errorMessage}</span>
+            {isNetworkError ? (
+              <button
+                type="button"
+                onClick={() => setLoadRetryToken((count) => count + 1)}
+                className="cursor-pointer rounded-md border border-[var(--status-risk-ink)] px-3 py-1.5 text-meta font-semibold"
+              >
+                Retry
+              </button>
+            ) : null}
+          </div>
         ) : null}
 
         {loading ? (
@@ -457,7 +662,10 @@ export function ProposalBuilderPage() {
             </p>
           </section>
         ) : (
-          <div className="flex flex-col gap-8">
+          <fieldset
+            disabled={isLocked}
+            className="m-0 flex flex-col gap-8 border-0 p-0 disabled:opacity-90"
+          >
             {/* Section 1: Client & Settings */}
             <section
               aria-labelledby="section-client"
@@ -474,10 +682,10 @@ export function ProposalBuilderPage() {
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1.5">
                   <label
                     htmlFor="builder-client-name"
-                    className="text-body font-medium text-[var(--ink-primary)]"
+                    className="text-meta font-medium text-[var(--ink-primary)]"
                   >
                     Client name
                   </label>
@@ -485,6 +693,7 @@ export function ProposalBuilderPage() {
                     id="builder-client-name"
                     type="text"
                     required
+                    maxLength={120}
                     value={draft.clientName}
                     onChange={(event) =>
                       setDraft((prev) => ({
@@ -497,16 +706,17 @@ export function ProposalBuilderPage() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1.5">
                   <label
                     htmlFor="builder-client-email"
-                    className="text-body font-medium text-[var(--ink-primary)]"
+                    className="text-meta font-medium text-[var(--ink-primary)]"
                   >
                     Client email
                   </label>
                   <input
                     id="builder-client-email"
                     type="email"
+                    maxLength={254}
                     value={draft.clientEmail}
                     onChange={(event) =>
                       setDraft((prev) => ({
@@ -519,10 +729,10 @@ export function ProposalBuilderPage() {
                   />
                 </div>
 
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1.5">
                   <label
                     htmlFor="builder-currency"
-                    className="text-body font-medium text-[var(--ink-primary)]"
+                    className="text-meta font-medium text-[var(--ink-primary)]"
                   >
                     Currency
                   </label>
@@ -545,16 +755,38 @@ export function ProposalBuilderPage() {
                   </select>
                 </div>
 
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="builder-valid-until"
+                    className="text-meta font-medium text-[var(--ink-primary)]"
+                  >
+                    Valid until (optional)
+                  </label>
+                  <input
+                    id="builder-valid-until"
+                    type="date"
+                    value={draft.validUntil}
+                    onChange={(event) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        validUntil: event.target.value,
+                      }))
+                    }
+                    className="min-h-[48px] w-full rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-4 py-3 text-body text-[var(--ink-primary)] hover:border-[var(--ink-primary)]"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5 sm:col-span-2">
                   <label
                     htmlFor="builder-booking-url"
-                    className="text-body font-medium text-[var(--ink-primary)]"
+                    className="text-meta font-medium text-[var(--ink-primary)]"
                   >
                     Booking link (optional)
                   </label>
                   <input
                     id="builder-booking-url"
                     type="url"
+                    maxLength={500}
                     value={draft.bookingUrl}
                     onChange={(event) =>
                       setDraft((prev) => ({
@@ -580,7 +812,7 @@ export function ProposalBuilderPage() {
                       ) : null}
                       Hide ValueAnchor branding on client view
                     </span>
-                    <span className="text-body text-[var(--ink-secondary)]">
+                    <span className="text-meta text-[var(--ink-secondary)]">
                       {isPro
                         ? 'Present this proposal strictly under your agency name.'
                         : 'Pro feature — free proposals include subtle ValueAnchor attribution.'}
@@ -620,7 +852,7 @@ export function ProposalBuilderPage() {
                     2. ROI &amp; internal cost inputs
                   </h2>
                   <p className="text-body text-[var(--ink-secondary)]">
-                    Annual problem cost anchors the 5× ceiling shown to clients;
+                    Annual problem cost anchors the 5× ceiling shown to you;
                     your internal hours set the private cost floor.
                   </p>
                 </div>
@@ -638,27 +870,27 @@ export function ProposalBuilderPage() {
                   id="builder-staff-count"
                   label="Staff count"
                   value={draft.roiInputs.staffCount}
-                  onChange={(value) => updateRoiField('staffCount', value)}
+                  onValueChange={(value) => updateRoiField('staffCount', value)}
                 />
                 <NumberField
                   id="builder-hours-week"
                   label="Hours / week"
                   value={draft.roiInputs.hoursPerWeek}
                   step="0.5"
-                  onChange={(value) => updateRoiField('hoursPerWeek', value)}
+                  onValueChange={(value) => updateRoiField('hoursPerWeek', value)}
                 />
                 <NumberField
                   id="builder-hourly-rate"
                   label="Client hourly rate"
                   prefix={currencySymbol}
                   value={draft.roiInputs.hourlyRate}
-                  onChange={(value) => updateRoiField('hourlyRate', value)}
+                  onValueChange={(value) => updateRoiField('hourlyRate', value)}
                 />
                 <NumberField
                   id="builder-missed-jobs"
                   label="Missed jobs / mo"
                   value={draft.roiInputs.missedJobsPerMonth}
-                  onChange={(value) =>
+                  onValueChange={(value) =>
                     updateRoiField('missedJobsPerMonth', value)
                   }
                 />
@@ -668,7 +900,9 @@ export function ProposalBuilderPage() {
                   prefix={currencySymbol}
                   step="50"
                   value={draft.roiInputs.avgTicketValue}
-                  onChange={(value) => updateRoiField('avgTicketValue', value)}
+                  onValueChange={(value) =>
+                    updateRoiField('avgTicketValue', value)
+                  }
                 />
               </div>
 
@@ -677,7 +911,7 @@ export function ProposalBuilderPage() {
                   <p className="text-body font-semibold text-[var(--ink-primary)]">
                     Internal only — never shown to clients
                   </p>
-                  <p className="text-body text-[var(--ink-secondary)]">
+                  <p className="text-meta text-[var(--ink-secondary)]">
                     Used to compute your private floor price: (gut estimate
                     hours × 2) × target hourly rate.
                   </p>
@@ -689,7 +923,7 @@ export function ProposalBuilderPage() {
                     label="Gut estimate hours"
                     value={draft.roiInputs.gutEstimateHours}
                     step="1"
-                    onChange={(value) =>
+                    onValueChange={(value) =>
                       updateRoiField('gutEstimateHours', value)
                     }
                   />
@@ -699,12 +933,12 @@ export function ProposalBuilderPage() {
                     prefix={currencySymbol}
                     value={draft.roiInputs.targetHourlyRate}
                     step="5"
-                    onChange={(value) =>
+                    onValueChange={(value) =>
                       updateRoiField('targetHourlyRate', value)
                     }
                   />
                   <div className="flex flex-col justify-end gap-1 pb-1">
-                    <span className="text-body text-[var(--ink-secondary)]">
+                    <span className="text-meta text-[var(--ink-secondary)]">
                       Annual cost of inaction ({draft.scenarioMode})
                     </span>
                     <span className="text-heading font-bold text-[var(--ink-primary)] tabular-nums">
@@ -730,14 +964,50 @@ export function ProposalBuilderPage() {
               aria-labelledby="section-offer"
               className="flex flex-col gap-8 rounded-xl bg-[var(--surface-1)] p-6 sm:p-8"
             >
-              <div className="flex flex-col gap-1">
-                <h2 id="section-offer" className="text-heading font-semibold">
-                  3. Map It / Build It / Run It
-                </h2>
-                <p className="text-body text-[var(--ink-secondary)]">
-                  Structure a 3-part commercial offer: fixed discovery, three
-                  build options, and optional flat-fee ongoing support.
-                </p>
+              <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+                <div className="flex flex-col gap-1">
+                  <h2 id="section-offer" className="text-heading font-semibold">
+                    3. Map It / Build It / Run It
+                  </h2>
+                  <p className="text-body text-[var(--ink-secondary)]">
+                    Structure a 3-part commercial offer: fixed discovery, three
+                    build options, and optional flat-fee ongoing support.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Industry template for deliverables"
+                    value={draft.verticalPreset}
+                    onChange={(event) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        verticalPreset: event.target.value,
+                      }))
+                    }
+                    className="min-h-[44px] rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-3 py-2 text-meta font-medium text-[var(--ink-primary)]"
+                  >
+                    {VERTICAL_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleApplyVerticalDeliverables}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-4 py-2 text-meta font-semibold text-[var(--ink-primary)] hover:border-[var(--ink-primary)]"
+                  >
+                    Apply Vertical Deliverables
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAutoFitGuardrails}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-4 py-2 text-meta font-semibold text-[var(--ink-primary)] hover:border-[var(--ink-primary)]"
+                  >
+                    Auto-fit tiers to guardrails
+                  </button>
+                </div>
               </div>
 
               {/* Map It */}
@@ -746,7 +1016,7 @@ export function ProposalBuilderPage() {
                   <h3 className="text-body font-semibold text-[var(--ink-primary)]">
                     Map It — Discovery &amp; Blueprint
                   </h3>
-                  <p className="text-body text-[var(--ink-secondary)]">
+                  <p className="text-meta text-[var(--ink-secondary)]">
                     Fixed upfront fee included in each tier&apos;s Year-1 total.
                   </p>
                 </div>
@@ -756,7 +1026,7 @@ export function ProposalBuilderPage() {
                   prefix={currencySymbol}
                   step="100"
                   value={draft.discoveryFee}
-                  onChange={(value) =>
+                  onValueChange={(value) =>
                     setDraft((prev) => ({ ...prev, discoveryFee: value }))
                   }
                 />
@@ -768,7 +1038,7 @@ export function ProposalBuilderPage() {
                   <h3 className="text-body font-semibold text-[var(--ink-primary)]">
                     Build It — 3-Tier Options
                   </h3>
-                  <p className="text-body text-[var(--ink-secondary)]">
+                  <p className="text-meta text-[var(--ink-secondary)]">
                     Highlight one recommended option (Core is selected by
                     default). Year-1 totals include Map It + Build It + 12
                     months of Run It.
@@ -801,9 +1071,9 @@ export function ProposalBuilderPage() {
                             aria-pressed={tier.isRecommended}
                             onClick={() => setRecommendedTier(tier.tierKey)}
                             className={[
-                              'inline-flex min-h-[36px] cursor-pointer items-center rounded-md border-2 px-3 py-1 text-body font-medium transition-colors',
+                              'inline-flex min-h-[36px] cursor-pointer items-center rounded-md border-2 px-3 py-1 text-meta font-medium transition-colors',
                               tier.isRecommended
-                                ? 'border-transparent bg-[var(--color-accent-500)] text-white'
+                                ? 'border-transparent bg-[var(--ink-primary)] text-white'
                                 : 'border-[var(--border-control)] bg-[var(--surface-1)] text-[var(--ink-primary)] hover:border-[var(--ink-primary)]',
                             ].join(' ')}
                           >
@@ -811,16 +1081,17 @@ export function ProposalBuilderPage() {
                           </button>
                         </div>
 
-                        <div className="flex flex-col gap-2">
+                        <div className="flex flex-col gap-1.5">
                           <label
                             htmlFor={`tier-name-${tier.tierKey}`}
-                            className="text-body font-medium text-[var(--ink-primary)]"
+                            className="text-meta font-medium text-[var(--ink-primary)]"
                           >
                             Tier name
                           </label>
                           <input
                             id={`tier-name-${tier.tierKey}`}
                             type="text"
+                            maxLength={80}
                             value={tier.name}
                             onChange={(event) =>
                               updateTier(tier.tierKey, {
@@ -837,13 +1108,13 @@ export function ProposalBuilderPage() {
                           prefix={currencySymbol}
                           step="100"
                           value={tier.buildFee}
-                          onChange={(value) =>
+                          onValueChange={(value) =>
                             updateTier(tier.tierKey, { buildFee: value })
                           }
                         />
 
                         <div className="flex flex-col gap-2 rounded-lg bg-[var(--surface-1)] p-4">
-                          <div className="flex items-baseline justify-between gap-2 text-body">
+                          <div className="flex items-baseline justify-between gap-2 text-meta">
                             <span className="text-[var(--ink-secondary)]">
                               Year-1 Total
                             </span>
@@ -854,7 +1125,7 @@ export function ProposalBuilderPage() {
                               )}
                             </span>
                           </div>
-                          <div className="flex items-baseline justify-between gap-2 text-body">
+                          <div className="flex items-baseline justify-between gap-2 text-meta">
                             <span className="text-[var(--ink-secondary)]">
                               ROI Multiple
                             </span>
@@ -862,14 +1133,27 @@ export function ProposalBuilderPage() {
                               {(metrics?.roiMultiple ?? 0).toFixed(1)}×
                             </span>
                           </div>
+                          <div className="flex items-baseline justify-between gap-2 text-meta">
+                            <span className="text-[var(--ink-secondary)]">
+                              Payback
+                            </span>
+                            <span className="font-semibold text-[var(--ink-primary)] tabular-nums">
+                              {metrics?.paybackMonths === null ||
+                              metrics?.paybackMonths === undefined
+                                ? '—'
+                                : metrics.paybackMonths <= 0
+                                  ? 'Immediate'
+                                  : `~${metrics.paybackMonths.toFixed(1)} mo`}
+                            </span>
+                          </div>
                         </div>
 
-                        <div className="flex flex-col gap-2">
+                        <div className="flex flex-col gap-1.5">
                           <label
                             htmlFor={`tier-deliverables-${tier.tierKey}`}
-                            className="text-body font-medium text-[var(--ink-primary)]"
+                            className="text-meta font-medium text-[var(--ink-primary)]"
                           >
-                            Deliverables (one per line)
+                            Deliverables (one per line, max 15)
                           </label>
                           <textarea
                             id={`tier-deliverables-${tier.tierKey}`}
@@ -884,16 +1168,17 @@ export function ProposalBuilderPage() {
                           />
                         </div>
 
-                        <div className="flex flex-col gap-2">
+                        <div className="flex flex-col gap-1.5">
                           <label
                             htmlFor={`tier-boundaries-${tier.tierKey}`}
-                            className="text-body font-medium text-[var(--ink-primary)]"
+                            className="text-meta font-medium text-[var(--ink-primary)]"
                           >
                             Scope boundaries
                           </label>
                           <textarea
                             id={`tier-boundaries-${tier.tierKey}`}
                             rows={3}
+                            maxLength={1000}
                             value={tier.scopeBoundaries}
                             onChange={(event) =>
                               updateTier(tier.tierKey, {
@@ -909,7 +1194,7 @@ export function ProposalBuilderPage() {
                           label="Revision cap"
                           step="1"
                           value={tier.revisionCap}
-                          onChange={(value) =>
+                          onValueChange={(value) =>
                             updateTier(tier.tierKey, {
                               revisionCap: Math.round(value),
                             })
@@ -927,7 +1212,7 @@ export function ProposalBuilderPage() {
                   <h3 className="text-body font-semibold text-[var(--ink-primary)]">
                     Run It — Ongoing Support
                   </h3>
-                  <p className="text-body text-[var(--ink-secondary)]">
+                  <p className="text-meta text-[var(--ink-secondary)]">
                     Client owns all accounts and pays AI/API usage directly.
                   </p>
                 </div>
@@ -937,7 +1222,7 @@ export function ProposalBuilderPage() {
                   prefix={currencySymbol}
                   step="50"
                   value={draft.monthlyRetainer}
-                  onChange={(value) =>
+                  onValueChange={(value) =>
                     setDraft((prev) => ({ ...prev, monthlyRetainer: value }))
                   }
                 />
@@ -962,6 +1247,7 @@ export function ProposalBuilderPage() {
 
                 <button
                   type="button"
+                  disabled={draft.faqItems.length >= 12}
                   onClick={() =>
                     setDraft((prev) => ({
                       ...prev,
@@ -971,7 +1257,7 @@ export function ProposalBuilderPage() {
                       ],
                     }))
                   }
-                  className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-5 py-3 text-body font-semibold text-[var(--ink-primary)] transition-colors hover:border-[var(--ink-primary)]"
+                  className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] px-5 py-3 text-body font-semibold text-[var(--ink-primary)] transition-colors hover:border-[var(--ink-primary)] disabled:opacity-50"
                 >
                   <Plus className="h-4 w-4" aria-hidden="true" />
                   <span>Add FAQ item</span>
@@ -991,16 +1277,17 @@ export function ProposalBuilderPage() {
                       className="flex flex-col gap-4 border-b border-[var(--border-row)] pb-6 last:border-b-0 last:pb-0"
                     >
                       <div className="flex items-start justify-between gap-4">
-                        <div className="flex flex-1 flex-col gap-2">
+                        <div className="flex flex-1 flex-col gap-1.5">
                           <label
                             htmlFor={`faq-q-${index}`}
-                            className="text-body font-medium text-[var(--ink-primary)]"
+                            className="text-meta font-medium text-[var(--ink-primary)]"
                           >
                             Question {index + 1}
                           </label>
                           <input
                             id={`faq-q-${index}`}
                             type="text"
+                            maxLength={200}
                             value={item.question}
                             onChange={(event) => {
                               const nextQuestion = event.target.value
@@ -1029,22 +1316,23 @@ export function ProposalBuilderPage() {
                             }))
                           }
                           aria-label={`Remove FAQ item ${index + 1}`}
-                          className="mt-8 inline-flex min-h-[48px] min-w-[48px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-2 border-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--status-risk-ink)]"
+                          className="mt-7 inline-flex min-h-[48px] min-w-[48px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-2 border-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--status-risk-ink)]"
                         >
                           <Trash2 className="h-4 w-4" aria-hidden="true" />
                         </button>
                       </div>
 
-                      <div className="flex flex-col gap-2">
+                      <div className="flex flex-col gap-1.5">
                         <label
                           htmlFor={`faq-a-${index}`}
-                          className="text-body font-medium text-[var(--ink-primary)]"
+                          className="text-meta font-medium text-[var(--ink-primary)]"
                         >
                           Answer {index + 1}
                         </label>
                         <textarea
                           id={`faq-a-${index}`}
                           rows={2}
+                          maxLength={1500}
                           value={item.answer}
                           onChange={(event) => {
                             const nextAnswer = event.target.value
@@ -1066,63 +1354,95 @@ export function ProposalBuilderPage() {
                 )}
               </div>
             </section>
-
-            {/* Bottom Danger Zone — separated from Save */}
-            {savedProposal ? (
-              <section
-                aria-labelledby="section-danger"
-                className="mt-10 flex flex-col gap-4 rounded-xl border border-[var(--border-row)] bg-[var(--surface-1)] p-6 sm:flex-row sm:items-center sm:justify-between sm:p-8"
-              >
-                <div className="flex flex-col gap-1">
-                  <h2
-                    id="section-danger"
-                    className="text-body font-semibold text-[var(--status-risk-ink)]"
-                  >
-                    Delete proposal
-                  </h2>
-                  <p className="text-body text-[var(--ink-secondary)]">
-                    Permanently remove this proposal and disable its share link.
-                    This cannot be undone.
-                  </p>
-                </div>
-
-                {!confirmDelete ? (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(true)}
-                    className="inline-flex min-h-[48px] w-auto shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--status-risk-ink)] bg-transparent px-5 py-3 text-body font-semibold text-[var(--status-risk-ink)] transition-colors hover:bg-[var(--status-risk-bg)]"
-                  >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    <span>Delete Proposal</span>
-                  </button>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(false)}
-                      disabled={deleting}
-                      className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center rounded-lg border-2 border-transparent bg-transparent px-4 py-3 text-body font-semibold text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)]"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void handleDelete()
-                      }}
-                      disabled={deleting}
-                      className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-transparent bg-[var(--status-risk-ink)] px-5 py-3 text-body font-semibold text-white transition-colors hover:opacity-90 disabled:opacity-60"
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      <span>{deleting ? 'Deleting…' : 'Confirm delete'}</span>
-                    </button>
-                  </div>
-                )}
-              </section>
-            ) : null}
-          </div>
+          </fieldset>
         )}
+
+        {/* Bottom Danger Zone — separated from Save */}
+        {savedProposal && !loading ? (
+          <section
+            aria-labelledby="section-danger"
+            className="mt-6 flex flex-col gap-4 rounded-xl border border-[var(--border-row)] bg-[var(--surface-1)] p-6 sm:flex-row sm:items-center sm:justify-between sm:p-8"
+          >
+            <div className="flex flex-col gap-1">
+              <h2
+                id="section-danger"
+                className="text-body font-semibold text-[var(--status-risk-ink)]"
+              >
+                Delete proposal
+              </h2>
+              <p className="text-meta text-[var(--ink-secondary)]">
+                Permanently remove this proposal and disable its share link.
+                This cannot be undone.
+              </p>
+            </div>
+
+            {!confirmDelete ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="inline-flex min-h-[48px] w-auto shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-[var(--status-risk-ink)] bg-transparent px-5 py-3 text-body font-semibold text-[var(--status-risk-ink)] transition-colors hover:bg-[var(--status-risk-bg)]"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                <span>Delete Proposal</span>
+              </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  disabled={deleting}
+                  className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center rounded-lg border-2 border-transparent bg-transparent px-4 py-3 text-body font-semibold text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleDelete()
+                  }}
+                  disabled={deleting}
+                  className="inline-flex min-h-[48px] w-auto cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-transparent bg-[var(--status-risk-ink)] px-5 py-3 text-body font-semibold text-white transition-colors hover:opacity-90 disabled:opacity-60"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{deleting ? 'Deleting…' : 'Confirm delete'}</span>
+                </button>
+              </div>
+            )}
+          </section>
+        ) : null}
       </main>
+
+      {/* Sticky Bottom Save Bar when dirty */}
+      {isDirty ? (
+        <div className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--border-row)] bg-[var(--surface-1)] px-4 py-3 sm:px-8">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4">
+            <span className="text-meta font-semibold text-[var(--status-warn-ink)]">
+              Unsaved changes
+            </span>
+            <div className="flex items-center gap-3">
+              {restoredFromAutosave ? (
+                <button
+                  type="button"
+                  onClick={handleDiscardAutosave}
+                  className="cursor-pointer text-meta font-semibold text-[var(--ink-secondary)] underline underline-offset-4 hover:text-[var(--ink-primary)]"
+                >
+                  Discard draft
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  void handleSave()
+                }}
+                className="inline-flex min-h-[44px] w-auto shrink-0 cursor-pointer items-center justify-center rounded-lg border-2 border-transparent bg-[var(--color-accent-500)] px-5 py-2 text-meta font-semibold text-white hover:bg-[var(--color-accent-600)] disabled:opacity-60"
+              >
+                {saving ? 'Saving…' : 'Save Proposal'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {savedProposal ? (
         <SendProposalModal
@@ -1135,58 +1455,13 @@ export function ProposalBuilderPage() {
           }}
         />
       ) : null}
-    </div>
-  )
-}
 
-interface NumberFieldProps {
-  id: string
-  label: string
-  value: number
-  step?: string
-  prefix?: string
-  onChange: (value: number) => void
-}
-
-function NumberField({
-  id,
-  label,
-  value,
-  step = '1',
-  prefix,
-  onChange,
-}: NumberFieldProps) {
-  return (
-    <div className="flex flex-col gap-2">
-      <label
-        htmlFor={id}
-        className="text-body font-medium text-[var(--ink-primary)]"
-      >
-        {label}
-      </label>
-      <div className="relative flex items-center">
-        {prefix ? (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute left-4 text-body font-medium text-[var(--ink-muted)] tabular-nums"
-          >
-            {prefix}
-          </span>
-        ) : null}
-        <input
-          id={id}
-          type="number"
-          inputMode="decimal"
-          min={0}
-          step={step}
-          value={Number.isFinite(value) ? value : 0}
-          onChange={(event) => onChange(parseNonNegativeInput(event.target.value))}
-          className={[
-            'min-h-[48px] w-full rounded-lg border-2 border-[var(--border-control)] bg-[var(--surface-1)] py-3 pr-4 text-body font-medium text-[var(--ink-primary)] tabular-nums hover:border-[var(--ink-primary)]',
-            prefix ? 'pl-10' : 'pl-4',
-          ].join(' ')}
-        />
-      </div>
+      <Toast
+        message={toastMessage}
+        actionLabel={restoredFromAutosave ? 'Discard draft' : undefined}
+        onAction={restoredFromAutosave ? handleDiscardAutosave : undefined}
+        onDismiss={() => setToastMessage(null)}
+      />
     </div>
   )
 }

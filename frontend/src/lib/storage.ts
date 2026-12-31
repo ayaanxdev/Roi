@@ -2,6 +2,7 @@ import type { BootstrapResponse, ProposalDraft } from '../types/proposal.ts'
 
 export const DRAFT_STORAGE_KEY = 'proposal_roi_draft_v1'
 export const BOOTSTRAP_CACHE_KEY = 'proposal_bootstrap_cache_v1'
+const BUILDER_AUTOSAVE_PREFIX = 'proposal_builder_autosave_'
 
 export function readRoiDraft(): Partial<ProposalDraft> | null {
   try {
@@ -76,6 +77,46 @@ export function writeBootstrapCache(data: BootstrapResponse): void {
 export function clearBootstrapCache(): void {
   try {
     window.localStorage.removeItem(BOOTSTRAP_CACHE_KEY)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readBuilderAutosave(
+  key: string,
+): { draft: ProposalDraft; savedAt: number } | null {
+  try {
+    const raw = window.localStorage.getItem(`${BUILDER_AUTOSAVE_PREFIX}${key}`)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as unknown
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'draft' in parsed &&
+      'savedAt' in parsed
+    ) {
+      return parsed as { draft: ProposalDraft; savedAt: number }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function writeBuilderAutosave(key: string, draft: ProposalDraft): void {
+  try {
+    window.localStorage.setItem(
+      `${BUILDER_AUTOSAVE_PREFIX}${key}`,
+      JSON.stringify({ draft, savedAt: Date.now() }),
+    )
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearBuilderAutosave(key: string): void {
+  try {
+    window.localStorage.removeItem(`${BUILDER_AUTOSAVE_PREFIX}${key}`)
   } catch {
     // Ignore storage errors
   }

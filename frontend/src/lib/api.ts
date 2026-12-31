@@ -3,6 +3,7 @@ import type {
   BackendErrorCode,
   BootstrapResponse,
   ProfileRecord,
+  ProfileUpdatePayload,
   ProposalRecord,
   ProposalSavePayload,
   PublicProposalResponse,
@@ -20,31 +21,45 @@ const KNOWN_ERROR_CODES = new Set<string>([
   'PRO_LIMIT_REACHED',
   'PRO_REQUIRED_FOR_BRANDING',
   'CLIENT_EMAIL_REQUIRED',
+  'PROPOSAL_ALREADY_ACCEPTED',
+  'PROPOSAL_LOCKED_ACCEPTED',
+  'EMAIL_DELIVERY_FAILED',
 ])
 
 export class ApiError extends Error {
   readonly status: number
   readonly code: BackendErrorCode | null
   readonly detail: unknown
+  readonly isNetworkError: boolean
 
   constructor(
     message: string,
     status: number,
     code: BackendErrorCode | null = null,
     detail: unknown = null,
+    isNetworkError = false,
   ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.detail = detail
+    this.isNetworkError = isNetworkError
   }
 }
 
 let unauthorizedHandler: (() => void) | null = null
+let slowRequestHandler: ((slow: boolean) => void) | null = null
+let activeSlowCount = 0
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
+}
+
+export function setSlowRequestHandler(
+  handler: ((slow: boolean) => void) | null,
+): void {
+  slowRequestHandler = handler
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -58,13 +73,23 @@ function toNumber(value: unknown, fallback = 0): number {
   return fallback
 }
 
+function toNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null
+  const num = toNumber(value, Number.NaN)
+  return Number.isFinite(num) ? num : null
+}
+
 function normalizeProfile(raw: Record<string, unknown>): ProfileRecord {
   return {
     id: String(raw.id ?? ''),
     email: String(raw.email ?? ''),
     agency_name: raw.agency_name ? String(raw.agency_name) : null,
     default_hourly_rate: toNumber(raw.default_hourly_rate, 150),
-    default_currency: (raw.default_currency as ProfileRecord['default_currency']) ?? 'USD',
+    default_currency:
+      (raw.default_currency as ProfileRecord['default_currency']) ?? 'USD',
+    default_booking_url: raw.default_booking_url
+      ? String(raw.default_booking_url)
+      : null,
     is_pro: Boolean(raw.is_pro),
     created_at: raw.created_at ? String(raw.created_at) : null,
   }
@@ -85,6 +110,8 @@ function normalizeTier(raw: Record<string, unknown>): TierRecord {
     revision_cap: Math.max(0, Math.round(toNumber(raw.revision_cap, 2))),
     year_1_total: toNumber(raw.year_1_total),
     roi_multiple: toNumber(raw.roi_multiple),
+    net_year_1_value: toNumber(raw.net_year_1_value),
+    payback_months: toNullableNumber(raw.payback_months),
     sort_order: Math.round(toNumber(raw.sort_order, 1)),
     below_floor: Boolean(raw.below_floor),
     above_ceiling: Boolean(raw.above_ceiling),
@@ -106,9 +133,11 @@ function normalizeProposal(raw: Record<string, unknown>): ProposalRecord {
     vertical_preset: raw.vertical_preset ? String(raw.vertical_preset) : null,
     currency: (raw.currency as ProposalRecord['currency']) ?? 'USD',
     booking_url: raw.booking_url ? String(raw.booking_url) : null,
+    valid_until: raw.valid_until ? String(raw.valid_until) : null,
     hide_branding: Boolean(raw.hide_branding),
     status: (raw.status as ProposalRecord['status']) ?? 'draft',
-    scenario_mode: (raw.scenario_mode as ProposalRecord['scenario_mode']) ?? 'realistic',
+    scenario_mode:
+      (raw.scenario_mode as ProposalRecord['scenario_mode']) ?? 'realistic',
     roi_inputs: {
       staff_count: toNumber(inputs.staff_count),
       hours_per_week: toNumber(inputs.hours_per_week),
@@ -120,7 +149,8 @@ function normalizeProposal(raw: Record<string, unknown>): ProposalRecord {
     },
     roi_outputs: {
       scenario_mode:
-        (outputs.scenario_mode as ProposalRecord['scenario_mode']) ?? 'realistic',
+        (outputs.scenario_mode as ProposalRecord['scenario_mode']) ??
+        'realistic',
       annual_labor_cost: toNumber(outputs.annual_labor_cost),
       annual_lost_revenue: toNumber(outputs.annual_lost_revenue),
       base_annual_problem_cost: toNumber(outputs.base_annual_problem_cost),
@@ -164,7 +194,10 @@ async function getAccessToken(): Promise<string | null> {
   return data.session?.access_token ?? null
 }
 
-function extractErrorDetails(body: unknown, status: number): {
+function extractErrorDetails(
+  body: unknown,
+  status: number,
+): {
   message: string
   code: BackendErrorCode | null
 } {
@@ -178,20 +211,40 @@ function extractErrorDetails(body: unknown, status: number): {
         return {
           code,
           message:
-            'You have reached the 3-proposal limit on the Free plan. Upgrade to Pro to save unlimited proposals.',
+            'You have reached the 3-proposal limit on the Free plan. Upgrade to ValueAnchor Pro to save unlimited proposals.',
         }
       }
       if (code === 'PRO_REQUIRED_FOR_BRANDING') {
         return {
           code,
           message:
-            'Hiding branding on client proposals is a Pro feature. Upgrade to Pro to enable white-label links.',
+            'Hiding branding on client proposals is a Pro feature. Upgrade to ValueAnchor Pro to enable white-label links.',
         }
       }
       if (code === 'CLIENT_EMAIL_REQUIRED') {
         return {
           code,
           message: 'Add a client email address before sending the proposal.',
+        }
+      }
+      if (code === 'PROPOSAL_ALREADY_ACCEPTED') {
+        return {
+          code,
+          message: 'This proposal has already been accepted.',
+        }
+      }
+      if (code === 'PROPOSAL_LOCKED_ACCEPTED') {
+        return {
+          code,
+          message:
+            'Accepted proposals are locked to protect agreed terms. Duplicate it to create a new revision.',
+        }
+      }
+      if (code === 'EMAIL_DELIVERY_FAILED') {
+        return {
+          code,
+          message:
+            'We could not deliver the email right now. Please check the address and retry, or copy the share link directly.',
         }
       }
       return { code, message: detail }
@@ -241,6 +294,8 @@ function normalizePublicTier(raw: Record<string, unknown>): PublicTierResponse {
     revision_cap: Math.max(0, Math.round(toNumber(raw.revision_cap, 2))),
     year_1_total: toNumber(raw.year_1_total),
     roi_multiple: toNumber(raw.roi_multiple),
+    net_year_1_value: toNumber(raw.net_year_1_value),
+    payback_months: toNullableNumber(raw.payback_months),
     sort_order: Math.round(toNumber(raw.sort_order, 1)),
   }
 }
@@ -259,6 +314,7 @@ function normalizePublicProposal(
     vertical_preset: raw.vertical_preset ? String(raw.vertical_preset) : null,
     currency: (raw.currency as PublicProposalResponse['currency']) ?? 'USD',
     booking_url: raw.booking_url ? String(raw.booking_url) : null,
+    valid_until: raw.valid_until ? String(raw.valid_until) : null,
     agency_name: raw.agency_name ? String(raw.agency_name) : null,
     show_branding: Boolean(raw.show_branding),
     status: (raw.status as PublicProposalResponse['status']) ?? 'draft',
@@ -285,7 +341,6 @@ function normalizePublicProposal(
         realistic: toNumber(scenarios.realistic),
         optimistic: toNumber(scenarios.optimistic),
       },
-      ceiling_5x: toNumber(outputs.ceiling_5x),
     },
     discovery_fee: toNumber(raw.discovery_fee),
     monthly_retainer: toNumber(raw.monthly_retainer),
@@ -312,22 +367,49 @@ async function requestJson<T>(
   path: string,
   options: RequestInit = {},
   includeAuth = true,
+  attachOptionalAuth = false,
 ): Promise<T> {
   const headers = new Headers(options.headers)
   if (!headers.has('Content-Type') && options.body !== undefined) {
     headers.set('Content-Type', 'application/json')
   }
-  if (includeAuth) {
+  if (includeAuth || attachOptionalAuth) {
     const token = await getAccessToken()
     if (token) {
       headers.set('Authorization', `Bearer ${token}`)
     }
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-  })
+  let markedSlow = false
+  const slowTimer = window.setTimeout(() => {
+    markedSlow = true
+    activeSlowCount += 1
+    if (slowRequestHandler) slowRequestHandler(true)
+  }, 4000)
+
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+    })
+  } catch {
+    throw new ApiError(
+      'Unable to reach the server. Check your connection and try again.',
+      0,
+      null,
+      null,
+      true,
+    )
+  } finally {
+    window.clearTimeout(slowTimer)
+    if (markedSlow) {
+      activeSlowCount = Math.max(0, activeSlowCount - 1)
+      if (slowRequestHandler && activeSlowCount === 0) {
+        slowRequestHandler(false)
+      }
+    }
+  }
 
   if (response.status === 401 && includeAuth) {
     await handleUnauthorized()
@@ -368,6 +450,16 @@ export async function getBootstrap(): Promise<BootstrapResponse> {
   }
 }
 
+export async function updateProfile(
+  payload: ProfileUpdatePayload,
+): Promise<ProfileRecord> {
+  const raw = await requestJson<Record<string, unknown>>('/api/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+  return normalizeProfile(raw)
+}
+
 export async function createProposal(
   payload: ProposalSavePayload,
 ): Promise<ProposalRecord> {
@@ -399,6 +491,16 @@ export async function updateProposal(
   return normalizeProposal(raw)
 }
 
+export async function duplicateProposal(id: string): Promise<ProposalRecord> {
+  const raw = await requestJson<Record<string, unknown>>(
+    `/api/proposals/${encodeURIComponent(id)}/duplicate`,
+    {
+      method: 'POST',
+    },
+  )
+  return normalizeProposal(raw)
+}
+
 export async function deleteProposal(id: string): Promise<void> {
   await requestJson<void>(`/api/proposals/${encodeURIComponent(id)}`, {
     method: 'DELETE',
@@ -417,11 +519,14 @@ export async function sendProposal(id: string): Promise<ProposalRecord> {
 
 export async function getPublicProposal(
   slug: string,
+  preview = false,
 ): Promise<PublicProposalResponse> {
+  const query = preview ? '?preview=true' : ''
   const raw = await requestJson<Record<string, unknown>>(
-    `/api/public/proposals/${encodeURIComponent(slug)}`,
+    `/api/public/proposals/${encodeURIComponent(slug)}${query}`,
     {},
     false,
+    preview,
   )
   return normalizePublicProposal(raw)
 }

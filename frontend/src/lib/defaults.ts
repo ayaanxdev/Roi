@@ -1,13 +1,15 @@
 import { calculateRoi } from './math.ts'
-import { DEFAULT_PRESET } from './presets.ts'
+import { DEFAULT_PRESET, getPresetById } from './presets.ts'
 import type {
   CurrencyCode,
   FaqItem,
+  ProfileRecord,
   ProposalDraft,
   ProposalRecord,
   RoiInputs,
   ScenarioMode,
   TierDraft,
+  TierKey,
 } from '../types/proposal.ts'
 
 export const DEFAULT_FAQ_ITEMS: FaqItem[] = [
@@ -33,10 +35,32 @@ function roundToStep(value: number, step: number): number {
   return Math.round(value / step) * step
 }
 
+export function buildVerticalTiers(
+  presetId: string | null,
+  fees: Record<TierKey, number>,
+): TierDraft[] {
+  const preset = getPresetById(presetId) ?? DEFAULT_PRESET
+  const keys: TierKey[] = ['small', 'core', 'full']
+
+  return keys.map((tierKey) => {
+    const template = preset.tierTemplates[tierKey]
+    return {
+      tierKey,
+      name: template.name,
+      buildFee: fees[tierKey],
+      isRecommended: tierKey === 'core',
+      deliverables: [...template.deliverables],
+      scopeBoundaries: template.scopeBoundaries,
+      revisionCap: template.revisionCap,
+    }
+  })
+}
+
 export function buildDefaultOffer(
   roiInputs: RoiInputs,
   scenarioMode: ScenarioMode,
   currency: CurrencyCode,
+  presetId: string = DEFAULT_PRESET.id,
 ): {
   discoveryFee: number
   monthlyRetainer: number
@@ -47,10 +71,16 @@ export function buildDefaultOffer(
   const ceiling = outputs.ceiling5x
   const floor = outputs.floorPrice
 
-  const rawDiscovery = roundToStep(Math.min(ceiling * 0.08, currency === 'INR' ? 50000 : 2500), step)
+  const rawDiscovery = roundToStep(
+    Math.min(ceiling * 0.08, currency === 'INR' ? 50000 : 2500),
+    step,
+  )
   const discoveryFee = ceiling > 0 ? Math.max(0, rawDiscovery) : 0
 
-  const rawRetainer = roundToStep(Math.min(ceiling * 0.02, currency === 'INR' ? 20000 : 800), currency === 'INR' ? 500 : 50)
+  const rawRetainer = roundToStep(
+    Math.min(ceiling * 0.02, currency === 'INR' ? 20000 : 800),
+    currency === 'INR' ? 500 : 50,
+  )
   const monthlyRetainer = ceiling > 0 ? Math.max(0, rawRetainer) : 0
 
   const availableBuildBudget = Math.max(
@@ -71,63 +101,36 @@ export function buildDefaultOffer(
     roundToStep(availableBuildBudget, step),
   )
 
-  const tiers: TierDraft[] = [
-    {
-      tierKey: 'small',
-      name: 'Small — Focused Quick Win',
-      buildFee: smallBuildFee,
-      isRecommended: false,
-      deliverables: [
-        'Primary workflow automation mapped and deployed',
-        'Error alerts and basic runbook documentation',
-        '1 team handover walkthrough',
-      ],
-      scopeBoundaries:
-        'Covers one core workflow only. Legacy data cleanup and third-party custom apps are excluded.',
-      revisionCap: 1,
-    },
-    {
-      tierKey: 'core',
-      name: 'Core — End-to-End System',
-      buildFee: coreBuildFee,
-      isRecommended: true,
-      deliverables: [
-        'End-to-end lead, follow-up, and admin automation',
-        'CRM & calendar sync with duplicate protection',
-        'Live failure monitoring and team training session',
-        '30-day post-launch stabilization window',
-      ],
-      scopeBoundaries:
-        'Up to 3 connected tools and standard APIs. Paid third-party subscriptions and AI usage are billed directly to your accounts.',
-      revisionCap: 2,
-    },
-    {
-      tierKey: 'full',
-      name: 'Full — Multi-Team Operations',
-      buildFee: fullBuildFee,
-      isRecommended: false,
-      deliverables: [
-        'Everything in Core plus secondary department workflows',
-        'Executive reporting dashboard for weekly throughput',
-        'Role-based approvals and exception routing',
-        '60-day priority optimization and team enablement',
-      ],
-      scopeBoundaries:
-        'Does not include custom mobile apps or ERP migrations. External API usage fees remain client-owned.',
-      revisionCap: 3,
-    },
-  ]
-
   return {
     discoveryFee,
     monthlyRetainer,
-    tiers,
+    tiers: buildVerticalTiers(presetId, {
+      small: smallBuildFee,
+      core: coreBuildFee,
+      full: fullBuildFee,
+    }),
   }
 }
 
 export function createInitialDraft(
   stored: Partial<ProposalDraft> | null,
+  profile: ProfileRecord | null = null,
 ): ProposalDraft {
+  const presetId = stored?.verticalPreset ?? DEFAULT_PRESET.id
+  const currency: CurrencyCode =
+    stored?.currency === 'USD' ||
+    stored?.currency === 'INR' ||
+    stored?.currency === 'EUR'
+      ? stored.currency
+      : profile?.default_currency ?? 'USD'
+
+  const scenarioMode: ScenarioMode =
+    stored?.scenarioMode === 'conservative' ||
+    stored?.scenarioMode === 'realistic' ||
+    stored?.scenarioMode === 'optimistic'
+      ? stored.scenarioMode
+      : 'realistic'
+
   const roiInputs: RoiInputs = {
     staffCount:
       typeof stored?.roiInputs?.staffCount === 'number' &&
@@ -163,31 +166,18 @@ export function createInitialDraft(
       typeof stored?.roiInputs?.targetHourlyRate === 'number' &&
       stored.roiInputs.targetHourlyRate >= 0
         ? stored.roiInputs.targetHourlyRate
-        : DEFAULT_PRESET.inputs.targetHourlyRate,
+        : profile?.default_hourly_rate ?? DEFAULT_PRESET.inputs.targetHourlyRate,
   }
 
-  const currency: CurrencyCode =
-    stored?.currency === 'USD' ||
-    stored?.currency === 'INR' ||
-    stored?.currency === 'EUR'
-      ? stored.currency
-      : 'USD'
-
-  const scenarioMode: ScenarioMode =
-    stored?.scenarioMode === 'conservative' ||
-    stored?.scenarioMode === 'realistic' ||
-    stored?.scenarioMode === 'optimistic'
-      ? stored.scenarioMode
-      : 'realistic'
-
-  const defaultOffer = buildDefaultOffer(roiInputs, scenarioMode, currency)
+  const defaultOffer = buildDefaultOffer(roiInputs, scenarioMode, currency, presetId)
 
   return {
     clientName: stored?.clientName ?? '',
     clientEmail: stored?.clientEmail ?? '',
-    verticalPreset: stored?.verticalPreset ?? DEFAULT_PRESET.id,
+    verticalPreset: presetId,
     currency,
-    bookingUrl: stored?.bookingUrl ?? '',
+    bookingUrl: stored?.bookingUrl ?? profile?.default_booking_url ?? '',
+    validUntil: stored?.validUntil ?? '',
     hideBranding: Boolean(stored?.hideBranding),
     scenarioMode,
     roiInputs,
@@ -205,6 +195,7 @@ export function proposalRecordToDraft(record: ProposalRecord): ProposalDraft {
     verticalPreset: record.vertical_preset ?? DEFAULT_PRESET.id,
     currency: record.currency,
     bookingUrl: record.booking_url ?? '',
+    validUntil: record.valid_until ?? '',
     hideBranding: record.hide_branding,
     scenarioMode: record.scenario_mode,
     roiInputs: {

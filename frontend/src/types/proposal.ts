@@ -53,6 +53,8 @@ export interface TierPricingOutput {
   buildFee: number
   year1Total: number
   roiMultiple: number
+  netYear1Value: number
+  paybackMonths: number | null
   belowFloor: boolean
   aboveCeiling: boolean
 }
@@ -63,6 +65,7 @@ export interface ProposalDraft {
   verticalPreset: string
   currency: CurrencyCode
   bookingUrl: string
+  validUntil: string
   hideBranding: boolean
   scenarioMode: ScenarioMode
   roiInputs: RoiInputs
@@ -72,14 +75,22 @@ export interface ProposalDraft {
   tiers: TierDraft[]
 }
 
+export interface VerticalTierTemplate {
+  name: string
+  deliverables: string[]
+  scopeBoundaries: string
+  revisionCap: number
+}
+
 export interface VerticalPreset {
   id: string
   label: string
   description: string
   inputs: RoiInputs
+  tierTemplates: Record<TierKey, VerticalTierTemplate>
 }
 
-/* Backend API models (normalized to camelCase & numeric types) */
+/* Backend API models (normalized to numeric types) */
 
 export interface ApiRoiInputs {
   staff_count: number
@@ -107,6 +118,7 @@ export interface ProposalSavePayload {
   vertical_preset: string | null
   currency: CurrencyCode
   booking_url: string | null
+  valid_until: string | null
   hide_branding: boolean
   scenario_mode: ScenarioMode
   roi_inputs: ApiRoiInputs
@@ -122,8 +134,16 @@ export interface ProfileRecord {
   agency_name: string | null
   default_hourly_rate: number
   default_currency: CurrencyCode
+  default_booking_url: string | null
   is_pro: boolean
   created_at: string | null
+}
+
+export interface ProfileUpdatePayload {
+  agency_name?: string | null
+  default_hourly_rate?: number
+  default_currency?: CurrencyCode
+  default_booking_url?: string | null
 }
 
 export interface TierRecord {
@@ -138,6 +158,8 @@ export interface TierRecord {
   revision_cap: number
   year_1_total: number
   roi_multiple: number
+  net_year_1_value: number
+  payback_months: number | null
   sort_order: number
   below_floor: boolean
   above_ceiling: boolean
@@ -152,6 +174,7 @@ export interface ProposalRecord {
   vertical_preset: string | null
   currency: CurrencyCode
   booking_url: string | null
+  valid_until: string | null
   hide_branding: boolean
   status: ProposalStatus
   scenario_mode: ScenarioMode
@@ -191,8 +214,11 @@ export type BackendErrorCode =
   | 'PRO_LIMIT_REACHED'
   | 'PRO_REQUIRED_FOR_BRANDING'
   | 'CLIENT_EMAIL_REQUIRED'
+  | 'PROPOSAL_ALREADY_ACCEPTED'
+  | 'PROPOSAL_LOCKED_ACCEPTED'
+  | 'EMAIL_DELIVERY_FAILED'
 
-/* Sanitized public proposal models (omit private floor_price & internal hours/rates) */
+/* Sanitized public proposal models (omit private floor_price, ceiling_5x & internal hours/rates) */
 
 export interface PublicRoiInputs {
   staff_count: number
@@ -209,7 +235,6 @@ export interface PublicRoiOutputs {
   base_annual_problem_cost: number
   total_annual_problem_cost: number
   scenarios: ScenarioBreakdown
-  ceiling_5x: number
 }
 
 export interface PublicTierResponse {
@@ -223,6 +248,8 @@ export interface PublicTierResponse {
   revision_cap: number
   year_1_total: number
   roi_multiple: number
+  net_year_1_value: number
+  payback_months: number | null
   sort_order: number
 }
 
@@ -232,6 +259,7 @@ export interface PublicProposalResponse {
   vertical_preset: string | null
   currency: CurrencyCode
   booking_url: string | null
+  valid_until: string | null
   agency_name: string | null
   show_branding: boolean
   status: ProposalStatus
