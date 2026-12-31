@@ -4,10 +4,11 @@ import asyncio
 from collections import defaultdict
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from app.auth import get_current_user
 from app.db import get_supabase_client
+from app.limiter import limiter
 from app.schemas import BootstrapResponse, ProfileResponse, ProposalResponse
 
 router = APIRouter(prefix="/api", tags=["bootstrap"])
@@ -87,10 +88,13 @@ def _fetch_tiers_by_proposals(
 
 
 @router.get("/bootstrap", response_model=BootstrapResponse)
+@limiter.limit("60/minute")
 async def get_bootstrap(
+    request: Request,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> BootstrapResponse:
     """Concurrently load the authenticated user's profile and proposal list."""
+    del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 

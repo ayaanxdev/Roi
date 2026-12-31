@@ -723,6 +723,13 @@ def test_accepted_proposal_locked_for_patch_and_send(api_env: dict[str, Any]) ->
     assert send_resp.status_code == 409
     assert send_resp.json()["detail"] == "PROPOSAL_ALREADY_ACCEPTED"
 
+    delete_resp = client.delete(
+        f"/api/proposals/{prop_id}",
+        headers=api_env["headers_a"],
+    )
+    assert delete_resp.status_code == 409
+    assert delete_resp.json()["detail"] == "PROPOSAL_LOCKED_ACCEPTED"
+
 
 def test_send_email_failure_returns_502_and_preserves_viewed_status(
     api_env: dict[str, Any],
