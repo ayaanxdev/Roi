@@ -120,8 +120,12 @@ export function AuthGateModal({
         return
       }
 
-      if (password.length < 8) {
+      if (mode === 'signup' && password.length < 8) {
         setErrorMessage('Password must be at least 8 characters.')
+        return
+      }
+      if (mode === 'signin' && password.length === 0) {
+        setErrorMessage('Enter your password.')
         return
       }
 
@@ -287,7 +291,7 @@ export function AuthGateModal({
                 mode === 'signup' ? 'new-password' : 'current-password'
               }
               required
-              minLength={8}
+              minLength={mode === 'signup' ? 8 : undefined}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               placeholder={

@@ -1,15 +1,14 @@
-"""Shared SlowAPI rate limiter instance with proxy-aware IP extraction."""
+"""Shared SlowAPI rate limiter instance with edge-aware IP extraction."""
 
 from fastapi import Request
 from slowapi import Limiter
 
 
 def get_client_ip(request: Request) -> str:
-    """Resolve client IP from the rightmost X-Forwarded-For hop on Render."""
-    forwarded_for = request.headers.get("x-forwarded-for", "")
-    hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
-    if hops:
-        return hops[-1]
+    """Resolve client IP from cf-connecting-ip when present, else request.client.host."""
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
 
     if request.client and request.client.host:
         return request.client.host
