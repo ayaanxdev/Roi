@@ -2,6 +2,7 @@
 
 import html
 import logging
+import re
 from decimal import Decimal
 
 import resend
@@ -19,6 +20,10 @@ _CURRENCY_SYMBOLS: dict[str, str] = {
 
 class EmailDeliveryError(Exception):
     """Raised when Resend is configured but fails to deliver an email."""
+
+
+def _sanitize_header(value: str) -> str:
+    return re.sub(r"[\r\n]+", " ", value).strip()
 
 
 def _format_money(amount: Decimal, currency: str) -> str:
@@ -94,7 +99,7 @@ def send_proposal_email(
 
     safe_client = html.escape(client_name)
     safe_agency = html.escape(agency_name)
-    subject = f"Proposal from {agency_name} for {client_name}"
+    subject = _sanitize_header(f"Proposal from {agency_name} for {client_name}")
 
     html_body = _render_email_shell(
         heading=f"Your automation proposal from {agency_name}",
@@ -124,8 +129,10 @@ def send_proposal_email(
         "html": html_body,
         "text": text_body,
     }
-    if reply_to_email and reply_to_email.strip():
-        payload["reply_to"] = reply_to_email.strip()
+    if reply_to_email:
+        sanitized_reply_to = _sanitize_header(reply_to_email)
+        if sanitized_reply_to:
+            payload["reply_to"] = sanitized_reply_to
 
     try:
         resend.api_key = settings.resend_api_key
@@ -162,7 +169,7 @@ def send_acceptance_notification(
 
     safe_client = html.escape(client_name)
     safe_tier = html.escape(tier_name)
-    subject = f"{client_name} accepted the {tier_name} tier"
+    subject = _sanitize_header(f"{client_name} accepted the {tier_name} tier")
 
     detail_rows_html: list[str] = [
         f'<tr><td style="padding:6px 0;color:#626E80;">Client</td>'

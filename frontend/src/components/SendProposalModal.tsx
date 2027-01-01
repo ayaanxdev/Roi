@@ -46,21 +46,33 @@ export function SendProposalModal({
   const shareUrl = `${window.location.origin}/p/${proposal.slug}`
 
   const handleCopyLink = async () => {
+    setErrorMessage(null)
+    let didCopy = false
     try {
       await navigator.clipboard.writeText(shareUrl)
+      didCopy = true
     } catch {
       const textarea = document.createElement('textarea')
       textarea.value = shareUrl
       textarea.style.position = 'fixed'
       textarea.style.opacity = '0'
       document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
+      try {
+        textarea.select()
+        didCopy = document.execCommand('copy')
+      } finally {
+        textarea.remove()
+      }
     }
-    setCopied(true)
-    setPulseKey((key) => key + 1)
-    window.setTimeout(() => setCopied(false), 2000)
+    if (didCopy) {
+      setCopied(true)
+      setPulseKey((key) => key + 1)
+      window.setTimeout(() => setCopied(false), 2000)
+    } else {
+      setErrorMessage(
+        'Could not copy link automatically. Please select and copy it manually.',
+      )
+    }
   }
 
   const handleSend = async (event: React.FormEvent) => {

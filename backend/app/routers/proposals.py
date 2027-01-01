@@ -21,6 +21,7 @@ from app.schemas import (
     ProposalResponse,
     ProposalUpdate,
     TierInput,
+    _validate_email,
 )
 from app.services.analytics import track_proposal_sent
 from app.services.email import EmailDeliveryError, send_proposal_email
@@ -185,11 +186,14 @@ async def create_proposal(
 
 
 @router.get("/{proposal_id}", response_model=ProposalResponse)
+@limiter.limit("60/minute")
 async def get_proposal(
+    request: Request,
     proposal_id: UUID,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> ProposalResponse:
     """Fetch a single proposal strictly scoped to the authenticated owner."""
+    del request
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 
@@ -418,13 +422,36 @@ async def delete_proposal(
     supabase = get_supabase_client()
     owner_id = str(current_user["id"])
 
-    result = await asyncio.to_thread(
-        lambda: supabase.table("proposals")
-        .delete()
-        .eq("id", str(proposal_id))
-        .eq("owner_id", owner_id)
-        .execute()
+    existing = await asyncio.to_thread(
+        _get_owned_proposal, supabase, proposal_id, owner_id
     )
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Proposal not found.",
+        )
+    if existing.get("status") == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PROPOSAL_LOCKED_ACCEPTED",
+        )
+
+    try:
+        result = await asyncio.to_thread(
+            lambda: supabase.table("proposals")
+            .delete()
+            .eq("id", str(proposal_id))
+            .eq("owner_id", owner_id)
+            .execute()
+        )
+    except Exception as exc:
+        if "PROPOSAL_LOCKED_ACCEPTED" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="PROPOSAL_LOCKED_ACCEPTED",
+            ) from exc
+        raise
+
     if not result.data:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -571,6 +598,19 @@ async def send_proposal(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="CLIENT_EMAIL_REQUIRED",
         )
+    try:
+        validated_email = _validate_email(client_email)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="INVALID_CLIENT_EMAIL",
+        ) from exc
+    if not validated_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="CLIENT_EMAIL_REQUIRED",
+        )
+    client_email = validated_email
 
     profile = await asyncio.to_thread(ensure_profile, supabase, current_user)
     owner_email = str(profile.get("email") or current_user.get("email") or "").strip()
